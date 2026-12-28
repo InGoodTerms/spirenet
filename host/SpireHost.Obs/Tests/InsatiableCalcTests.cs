@@ -27,8 +27,8 @@ namespace SpireHost.Obs.Tests;
 /// </summary>
 public static class InsatiableCalcTests
 {
-    private const int ExpectedVocabHash = -2099757099;   // 0x82D83FD5
-    private const int ExpectedCatalogHash = -1799481386; // 0x94BE17D6
+    private const int ExpectedVocabHash = -1808323264;   // 0x94372D40
+    private const int ExpectedCatalogHash = -1945886826; // 0x8C041F96
 
     private sealed class TurnSnapshot
     {

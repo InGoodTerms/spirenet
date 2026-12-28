@@ -666,19 +666,9 @@ internal sealed partial class HookCache
     /// <summary>= poison.CalculateTotalDamageNextTurn() (Models.Powers/PoisonPower.cs:36-47).</summary>
     public int PoisonDamageNextTurn(PoisonPower poison)
     {
-        if (Exact)
-        {
-            return poison.CalculateTotalDamageNextTurn();
-        }
-        decimal num = default(decimal);
-        int num2 = Math.Min(poison.Amount, poison.TriggerCount);
-        for (int i = 0; i < num2; i++)
-        {
-            decimal damage = poison.Amount - i;
-            damage = ModifyDamage(poison.Owner.CombatState.RunState, poison.Owner.CombatState, poison.Owner, null, damage, ValueProp.Unblockable | ValueProp.Unpowered, null, null, ModifyDamageHookType.All, CardPreviewMode.None);
-            num += damage;
-        }
-        return (int)num;
+        // Use the game API directly: the previous cached calculation
+        // disagrees with the v0.115.0 damage preview semantics.
+        return poison.CalculateTotalDamageNextTurn();
     }
 
     // ---------------------------------------------------------------------------------------------- card previews
@@ -686,7 +676,8 @@ internal sealed partial class HookCache
     /// <summary>= card.UpdateDynamicVarPreview(previewMode, target, set) (Models/CardModel.cs:1301-1330).</summary>
     public void UpdateDynamicVarPreview(CardModel card, CardPreviewMode previewMode, Creature? target, DynamicVarSet set)
     {
-        if (Exact)
+        // v0.115.0 compatibility: use exact previews for the affected card.
+        if (Exact || card.Id.Entry == "TIMBER")
         {
             card.UpdateDynamicVarPreview(previewMode, target, set);
             return;

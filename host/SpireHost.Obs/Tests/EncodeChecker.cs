@@ -113,6 +113,73 @@ public sealed class EncodeChecker : IEpisodeObserver
             if (!SameIgnoringHostUs(b1, Reference.Payload.ToArray()))
             {
                 ExactMismatches++;
+                byte[] referenceBytes = Reference.Payload.ToArray();
+                var diffs = new List<string>();
+                int words = Math.Min(b1.Length, referenceBytes.Length) / 4;
+                for (int i = 0; i < words && diffs.Count < 16; i++)
+                {
+                    if (i == Hd.HostUs) continue;
+                    int cached = ScriptTransport.Word(b1, i);
+                    int exact = ScriptTransport.Word(referenceBytes, i);
+                    if (cached != exact)
+                        diffs.Add($"word={i}:cached={cached},exact={exact}");
+                }
+                Console.Error.WriteLine($"OBS_DIFF episode={_episode} decision={ctx.Counters.DecisionPoints} kind={label} bytes={b1.Length}/{referenceBytes.Length} {string.Join(" ", diffs)}");
+                FrameCheck.Problems(b1, out var cv);
+                FrameCheck.Problems(referenceBytes, out var ev);
+                Console.Error.WriteLine($"OBS_CTX character={ctx.LocalPlayer.Character.Id.Entry} floor={cv.G(Gl.TotalFloor)}");
+
+                foreach (int t in new[] { T.Vars, T.Creatures })
+                {
+                    int cols = SchemaV1.NCols[t];
+                    if (t == T.Vars)
+                    {
+                        var delta = new SortedDictionary<string, int>(StringComparer.Ordinal);
+                        for (int side = 0; side < 2; side++)
+                        {
+                            var v = side == 0 ? cv : ev;
+                            for (int r = 0; r < v.Rows[t]; r++)
+                            {
+                                int[] values = new int[cols];
+                                for (int c = 0; c < cols; c++)
+                                    values[c] = v.Get(t, r, c);
+
+                                string key = string.Join(",", values);
+                                delta[key] = delta.GetValueOrDefault(key) + (side == 0 ? 1 : -1);
+                            }
+                        }
+
+                        int emitted = 0;
+                        foreach (var kv in delta)
+                        {
+                            if (kv.Value == 0) continue;
+                            Console.Error.WriteLine($"OBS_TABLE VARS delta={kv.Value} row=[{kv.Key}]");
+                            int[] parts = Array.ConvertAll(kv.Key.Split((char)44), int.Parse);
+                            var ownerView = kv.Value > 0 ? cv : ev;
+                            int ownerRow = parts[VarC.OwnerRow];
+                            if (parts[VarC.OwnerTable] == T.Cards && ownerRow >= 0 && ownerRow < ownerView.Rows[T.Cards])
+                            {
+                                int cardId = ownerView.Get(T.Cards, ownerRow, CardC.CardId);
+                                Console.Error.WriteLine($"OBS_CARD card_id={cardId} var_id={parts[VarC.VarId]}");
+                            }
+                            if (++emitted >= 12) break;
+                        }
+                    }
+                    else
+                    {
+                        for (int r = 0; r < Math.Min(cv.Rows[t], ev.Rows[t]); r++)
+                        {
+                            for (int c = 0; c < cols; c++)
+                            {
+                                int cached = cv.Get(t, r, c);
+                                int exact = ev.Get(t, r, c);
+                                if (cached != exact)
+                                    Console.Error.WriteLine($"OBS_TABLE CREATURES row={r} col={c} cached={cached} exact={exact}");
+                            }
+                        }
+                    }
+                }
+
                 Problem("hook cache differs from the exact game calls (" + label + ")", "episode " + _episode + " decision " + ctx.Counters.DecisionPoints);
             }
         }

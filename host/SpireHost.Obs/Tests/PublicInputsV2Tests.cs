@@ -58,8 +58,8 @@ namespace SpireHost.Obs.Tests;
 /// </summary>
 public static class PublicInputsV2Tests
 {
-    private const int ExpectedVocabHash = -2099757099;   // 0x82D83FD5
-    private const int ExpectedCatalogHash = -1799481386; // 0x94BE17D6
+    private const int ExpectedVocabHash = -1808323264;   // 0x94372D40
+    private const int ExpectedCatalogHash = -1945886826; // 0x8C041F96
     private const int Flags795 = ResetFlag.AutoSingle | ResetFlag.MapInCombat | ResetFlag.UpgradePreviews | ResetFlag.TargetPreviews | ResetFlag.Forecast | ResetFlag.Calc;
     private const int Flags6939 = Flags795 | ResetFlag.KnownDrawPositions | ResetFlag.StructuredRefs;
 

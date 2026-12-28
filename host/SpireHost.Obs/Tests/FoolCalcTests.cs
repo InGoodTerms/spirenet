@@ -25,8 +25,8 @@ namespace SpireHost.Obs.Tests;
 /// </summary>
 public static class FoolCalcTests
 {
-    private const int ExpectedVocabHash = -2099757099;   // 0x82D83FD5
-    private const int ExpectedCatalogHash = -1799481386; // 0x94BE17D6
+    private const int ExpectedVocabHash = -1808323264;   // 0x94372D40
+    private const int ExpectedCatalogHash = -1945886826; // 0x8C041F96
 
     private sealed class CalcFrame
     {
@@ -245,7 +245,7 @@ public static class FoolCalcTests
         facts["vocab_hash"] = $"{l.Vocab.Hash} (0x{l.Vocab.Hash:X8})";
         facts["catalog_hash"] = $"{l.CatalogHash} (0x{l.CatalogHash:X8})";
 
-        // ---- 1a. TWIN_SHOT unupgraded (base 7 + FOOL starter Aim 6 = 13 per hit -> 13x2 = 26) + KILL at HP=26 ----
+        // ---- 1a. TWIN_SHOT unupgraded (base 8 + FOOL starter Aim 6 = 14 per hit -> 14x2 = 28) + KILL at HP=28 ----
         {
             CalcFrame f = RunSingleSnapshot(session, l, "twinshot-base", async ctx =>
             {
@@ -255,20 +255,20 @@ public static class FoolCalcTests
                 await ScenarioTools.SetResources(ctx, 5, 0);
                 await ScenarioTools.AddCard(ctx, "TWIN_SHOT", PileType.Hand, upgrades: 0);
                 CombatState cs = ScenarioTools.CombatState(ctx);
-                cs._enemies[0].SetCurrentHpInternal(26);
-                cs._enemies[0].SetMaxHpInternal(26);
+                cs._enemies[0].SetCurrentHpInternal(28);
+                cs._enemies[0].SetMaxHpInternal(28);
             });
             List<string> vars = f.HandCardVars.GetValueOrDefault("TWIN_SHOT") ?? new List<string>();
             int dmg0 = f.FoeDmgReachable[0];
             bool kill0 = (f.FoeFlags[0] & FoeFlag.Kill) != 0;
             facts["twinshot_base"] = new { wire_vars = vars, foe0_dmg_reachable = dmg0, foe0_kill = kill0, side_effect = f.DeepSideEffect, exact_mismatch = f.ExactMismatch };
-            Check(vars.Count == 1 && vars[0] == "Damage=13", $"TWIN_SHOT wire VARS should be [Damage=13] only (no schema/wire change), got [{string.Join(",", vars)}]");
-            Check(dmg0 == 26, $"TWIN_SHOT (13x2): expected FOE.DMG_REACHABLE=26, got {dmg0}");
-            Check(kill0, $"TWIN_SHOT (13x2) vs 26 HP enemy: expected FOE.KILL=true, got {kill0}");
+            Check(vars.Count == 1 && vars[0] == "Damage=14", $"TWIN_SHOT wire VARS should be [Damage=14] only (no schema/wire change), got [{string.Join(",", vars)}]");
+            Check(dmg0 == 28, $"TWIN_SHOT (14x2): expected FOE.DMG_REACHABLE=28, got {dmg0}");
+            Check(kill0, $"TWIN_SHOT (14x2) vs 28 HP enemy: expected FOE.KILL=true, got {kill0}");
             Check(!f.DeepSideEffect && !f.ExactMismatch, "TWIN_SHOT base: side effect or exact mismatch");
         }
 
-        // ---- 1b. TWIN_SHOT+ upgraded (base 10 + Aim 6 = 16 per hit -> 16x2 = 32) ----
+        // ---- 1b. TWIN_SHOT+ upgraded (base 11 + Aim 6 = 17 per hit -> 17x2 = 34) ----
         {
             CalcFrame f = RunSingleSnapshot(session, l, "twinshot-upg", async ctx =>
             {
@@ -280,10 +280,10 @@ public static class FoolCalcTests
             });
             int dmg0 = f.FoeDmgReachable[0];
             facts["twinshot_upg"] = new { wire_vars = f.HandCardVars.GetValueOrDefault("TWIN_SHOT"), foe0_dmg_reachable = dmg0 };
-            Check(dmg0 == 32, $"TWIN_SHOT+ (16x2): expected FOE.DMG_REACHABLE=32, got {dmg0}");
+            Check(dmg0 == 34, $"TWIN_SHOT+ (17x2): expected FOE.DMG_REACHABLE=34, got {dmg0}");
         }
 
-        // ---- 1c. TWIN_SHOT+ + Strength +3 -> Damage 19, DMG_REACHABLE 38 ----
+        // ---- 1c. TWIN_SHOT+ + Strength +3 -> Damage 20, DMG_REACHABLE 40 ----
         {
             CalcFrame f = RunSingleSnapshot(session, l, "twinshot-dmg19", async ctx =>
             {
@@ -296,10 +296,10 @@ public static class FoolCalcTests
             });
             int dmg0 = f.FoeDmgReachable[0];
             facts["twinshot_dmg19"] = new { wire_vars = f.HandCardVars.GetValueOrDefault("TWIN_SHOT"), foe0_dmg_reachable = dmg0 };
-            Check(dmg0 == 38, $"TWIN_SHOT+ with Damage=19: expected FOE.DMG_REACHABLE=38, got {dmg0}");
+            Check(dmg0 == 40, $"TWIN_SHOT+ with Damage=20: expected FOE.DMG_REACHABLE=40, got {dmg0}");
         }
 
-        // ---- 1d. TWIN_SHOT + ReplayCount=1 (13 * 2 * 2 = 52) ----
+        // ---- 1d. TWIN_SHOT + ReplayCount=1 (14 * 2 * 2 = 56) ----
         {
             CalcFrame f = RunSingleSnapshot(session, l, "twinshot-replay", async ctx =>
             {
@@ -312,10 +312,10 @@ public static class FoolCalcTests
             });
             int dmg0 = f.FoeDmgReachable[0];
             facts["twinshot_replay"] = new { foe0_dmg_reachable = dmg0 };
-            Check(dmg0 == 52, $"TWIN_SHOT with ReplayCount=1 (13*2*2): expected FOE.DMG_REACHABLE=52, got {dmg0}");
+            Check(dmg0 == 56, $"TWIN_SHOT with ReplayCount=1 (14*2*2): expected FOE.DMG_REACHABLE=56, got {dmg0}");
         }
 
-        // ---- 1e. TWIN_SHOT + Thumbscrew relic (13 * 3 = 39) ----
+        // ---- 1e. TWIN_SHOT + Thumbscrew relic (14 * 3 = 42) ----
         {
             CalcFrame f = RunSingleSnapshot(session, l, "twinshot-thumbscrew", async ctx =>
             {
@@ -328,7 +328,7 @@ public static class FoolCalcTests
             });
             int dmg0 = f.FoeDmgReachable[0];
             facts["twinshot_thumbscrew"] = new { foe0_dmg_reachable = dmg0 };
-            Check(dmg0 == 39, $"TWIN_SHOT with Thumbscrew (13*3): expected FOE.DMG_REACHABLE=39, got {dmg0}");
+            Check(dmg0 == 42, $"TWIN_SHOT with Thumbscrew (14*3): expected FOE.DMG_REACHABLE=42, got {dmg0}");
         }
 
         // ---- 1f. TWIN_SHOT with 0 arrows available -> DMG_REACHABLE=0 ----
