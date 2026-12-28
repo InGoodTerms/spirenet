@@ -13,13 +13,13 @@ namespace SpireHost.Boot;
 /// </summary>
 public static class GameAssemblies
 {
-    /// <summary>SHA256 of the unmodified sts2.dll v0.114.0 (commit a7b9a9c0).</summary>
-    public const string PinnedSts2Sha256 = "ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d";
+    /// <summary>SHA256 of the unmodified sts2.dll v0.115.0 (commit 5b7e59a8).</summary>
+    public const string PinnedSts2Sha256 = "2472b7255d586efbb6c5cf5bc04aa56c8a90cb9bdf783b8bff0485d92beda2ec";
 
     /// <summary>release_info.json of the pinned build (version and commit).</summary>
-    public const string PinnedVersion = "v0.114.0";
+    public const string PinnedVersion = "v0.115.0";
 
-    public const string PinnedCommit = "a7b9a9c0";
+    public const string PinnedCommit = "5b7e59a8";
 
     /// <summary>Assemblies that must never be loaded into this process (third-party transport).</summary>
     private static readonly string[] Forbidden = { "sim", "sts2probe", "sim-ironclad-reference", "FairEngineHost" };

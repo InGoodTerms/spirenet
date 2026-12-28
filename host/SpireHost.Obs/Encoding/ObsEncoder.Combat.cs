@@ -36,15 +36,15 @@ public sealed partial class ObsEncoder
             return 0; // only the Fool's combat UI shows the melody; the history query is pointless for others
         }
         int bits = 0;
-        if (MelodyCmd.PlayedThisTurn(p, CardTag.Wah))
+        if (MelodyCmd.HasWahMelody(p))
         {
             bits |= 1;
         }
-        if (MelodyCmd.PlayedThisTurn(p, CardTag.Cho))
+        if (MelodyCmd.HasChoMelody(p))
         {
             bits |= 2;
         }
-        if (MelodyCmd.PlayedThisTurn(p, CardTag.Ki))
+        if (MelodyCmd.HasKiMelody(p))
         {
             bits |= 4;
         }
