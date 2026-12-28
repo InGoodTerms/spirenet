@@ -153,6 +153,10 @@ def cuda_blocking_sync(device_index: int = 0) -> bool:
     the CUDA runtime torch loaded; Windows: on the default device."""
     if sys.platform == "linux":
         import torch  # loads the CUDA runtime library torch was built with
+        # ROCm uses the HIP runtime, not NVIDIA libcudart.
+        # Leave synchronization scheduling at its backend default.
+        if torch.version.hip is not None:
+            return False
         assert torch.version.cuda is not None, "CPU-only torch build"
         cudart = ctypes.CDLL(f"libcudart.so.{torch.version.cuda.split('.')[0]}")
         assert int(cudart.cudaSetDevice(ctypes.c_int(device_index))) == 0
