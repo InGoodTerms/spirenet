@@ -30,8 +30,8 @@ from spire.proto import ProtocolError, frame_problems  # noqa: E402
 from spire.schema import Kind, Result, SchemaError  # noqa: E402
 from spire.vocab import Catalog, Vocab  # noqa: E402
 
-OBS_DLL = ROOT / "host" / "SpireHost.Obs" / "bin" / "Release" / "net9.0" / "SpireHost.Obs.dll"
-DATA = ROOT / "host" / "SpireHost.Obs" / "data"
+OBS_DLL = ROOT / "host" / "out" / "bin" / "SpireHost" / "release" / "SpireHost.dll"
+DATA = ROOT / "host" / "out" / "bin" / "SpireHost" / "release" / "vocab"
 CHARACTERS = ("IRONCLAD", "SILENT", "REGENT", "NECROBINDER", "DEFECT", "FOOL")
 G_ELITES_WON, G_BOSSES_WON, G_TERMINAL_REASON, G_POLICY_DECISIONS = 45, 46, 49, 51  # errata-v1 GLOBAL slots
 SEED_SPACE = 34 ** 12  # wire seeds: base-34 numbers of the 12-character game seed (errata P-4)
