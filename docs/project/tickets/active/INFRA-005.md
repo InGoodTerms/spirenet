@@ -1,13 +1,13 @@
 # INFRA-005 — Restricted local execution queue
 
-Status: active — pilot only; unattended training not enabled.
+Status: ACTIVE — owner-designated next priority; live V2 staging, sandbox and docs deployment verified; unattended GPU execution not enabled.
 Goal: let Tyler request verified local operations through GitHub without installing a new OS package or exposing a shell.
 Reason: this browser conversation has GitHub but no local PC execution context. The connected CLI is available locally. Keep raw checkpoints, game files and logs local.
 Dependencies: SAFE-001, INFRA-004, DEC-020, INFRA-003.
 Scope: owner-authenticated short-lived status/resume messages with a locally approved configuration; actual remote resume opt-in only after local gates; no arbitrary commands.
 Acceptance: see [pilot runbook](../../remote-dispatch.md); verify replay prevention, authentication, fail-closed preflight, checkpoint protection, thermal stop and live ROCm end-to-end run. No interruption to active training.
-Tests: eight offline unit tests passed in a cloud environment; local GitHub round-trip and hardware checks not run.
-Remaining: local enrollment, status round-trip, local failure-path testing, profile review, end-to-end resume, then optional persistent service. Add remote stop/eval and code deployment as separate scoped tickets, not as arbitrary shell access.
+Tests: 15 offline checks passed and live V2 staging, isolated CPU tests, and documentation deployment passed on CachyOS. GPU and restart behavior remain unverified.
+Remaining: SAFE-001 and INFRA-004, read-only checkpoint/run inspection, preflight, explicit local GPU authorization, bounded launch/stop/eval, separate experiment creation, fault testing and restart verification. No arbitrary shell access.
 
 ## 2026-12-30 status round-trip
 Local worker enrolled; manager posted owner-authenticated status job 8235194432 on PR #2. The local worker returned [worker online; trainer/host active](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8235203674). Status-only communication verified. No training launch, state change, thermal or real-host validation performed. Remote resume remains disabled; complete local gates before enabling it.
@@ -30,3 +30,6 @@ Owner reported installation complete. Browser-issued [capabilities reply](https:
 
 ## V2 live operation acceptance — 2026-12-30
 After owner requested a graceful stop, [status](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8235713173) reported no detected trainer/host (not independent checkpoint verification). [Stage](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8235725382) successfully fetched reviewed V2 commit 5ce8b63af88ed3030d93200284de0114be7e873a to private worktree. [Sandbox tests](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8235737448) passed on actual CachyOS PC. [Docs deployment](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8235761405) succeeded and verified local HEAD ecca3cbe52f3c5c8ce2c739f620fce06c6a57f4c (feature/infra-dispatch-live-proof-20261230, one documentation-only commit from port/v0.115.0). The remote stable ref was not moved. Local checkout is now expected to be ahead by that proof commit; synchronize via authorized Git operation before further promotion. No remote launch, dashboard deployment, checkpoint verification, GPU thermal stop, or reboot behavior tested. STOP preserved. Next: SAFE-001/INFRA-004 and explicit locally approved GPU permissions/profile before a bounded resume; new experiment/eval and graceful-stop operations not yet supported.
+
+## Owner priority — 2026-12-30
+Tyler requests the manager be able to operate the project from this chat without repeated local relay. This takes precedence over another long training session. Prepare one reviewed upgrade covering read-only run/checkpoint/thermal inspection, explicit approved launch profiles, bounded resume/experiment, graceful stop and evaluation, and report sanitized results. Keep STOP until checkpoint and stop event are checked; use a fresh distinct smoke run or explicitly reviewed resume. Complete SAFE-001/INFRA-004 and test with a short real ROCm run before enabling unattended experiments. Local opt-in is required because the existing V2 worker cannot modify its own service permissions or install a successor. No sudo, arbitrary shell, auto-retries, secret publication or deletion of checkpoints. Verify user service recovery/restart separately. Owner can revoke access by disabling the user unit.
