@@ -21,3 +21,9 @@ Start with the existing algorithm until data shows a plateau. At independently c
 - Failure-driven restarts: https://arxiv.org/abs/2611.12088 (mixed results across characters).
 
 No papers above guarantee improved performance for our project; audit current source and full paper before implementation.
+
+## Preliminary experiment policy
+Prioritize research, implementation and correctness testing.
+Use synthetic environments for inexpensive screening.
+Do not treat synthetic gains as evidence of Slay the Spire gains.
+Reserve substantial GPU training for promising candidates.

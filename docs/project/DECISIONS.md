@@ -19,3 +19,18 @@ Append immutable numbered entries; mark prior entries superseded by a newer ID w
 | DEC-014 | Proposed | Use isolated worktrees for substantial experiments and separate technical/requirements review when appropriate. |
 
 New decision template: ID, date, status, problem, decision, alternatives, evidence, consequences, supersedes/superseded-by, owner approval (if applicable).
+
+## DEC-015 — Parallel research screening
+Status: Active
+Use independent agents and external CPU environments for
+research and preliminary tests before committing local GPU
+resources. Major experimental policy changes begin at
+50% independently validated Ironclad A10.
+
+## Post-audit decisions — 2026-12-30
+| ID | Status | Decision / rationale |
+|---|---|---|
+| DEC-016 | Active | Finish current ordinary PPO unchanged; require checkpoint/resume safety, compatibility checks, explicit real evaluation and verified ascension sampling before curriculum promotion. The current model is preserved. |
+| DEC-017 | Active | Run production-flag hidden-information and independent game parity validation; passing internal replay and baseline leak tests alone does not establish full fidelity. |
+| DEC-018 | Active | Basic throughput profiling is allowed between sessions now, independent of the 50% A10 research gate. Promote isolated changes only with repeated measured improvement and no material regression; do not change the live trainer. |
+| DEC-019 | Active | Dashboard remains read-only; cache historical input and incrementally tail current metrics. Card analytics remains evaluation-only, opt-in and gated on performance; no extra games for dashboard refresh. |

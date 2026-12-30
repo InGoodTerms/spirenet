@@ -14,3 +14,16 @@ One ticket per meaningful task, bug or research idea. Move its Markdown file fro
 | RES-003 | Backlog | PPO data reuse and plateau efficiency |
 | APP-001 | Backlog | Post-run coaching design |
 | EXP-001 | Completed | Normal vs boss practice A/B |
+| INFRA-002 | Backlog | Persistent training dashboard |
+| INFRA-003 | Backlog | Parallel research infrastructure |
+| SAFE-001 | Backlog — high | Fail closed on resume and protect existing runs |
+| TRAIN-004 | Backlog — high | Verify effective ascension sampling / overrides |
+| VAL-002 | Backlog — high | Production-flag hidden-information audit |
+| INFRA-004 | Backlog — high | Compatibility and run provenance safeguards |
+| VAL-003 | Backlog — high for real-host gate | Evaluation integrity and holdouts |
+| PERF-001 | Backlog — next inter-session benchmark | Actor batching and throughput |
+| PERF-002 | Backlog | Separate learner BF16 experiment |
+| DASH-002 | Backlog | Incremental dashboard metrics cache |
+| VAL-004 | Backlog — high | Site-table, version-pinned search and live-game parity evidence |
+
+The earlier dashboard/card-statistics roadmap addendum retains INFRA-002, INFRA-003 and STATS-001; INFRA-004 is the compatibility ticket (provisional INFRA-002 in the audit report). No existing tickets are marked complete by this audit.
