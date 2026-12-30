@@ -1,0 +1,36 @@
+name: CPU smoke checks
+
+on:
+  pull_request:
+    branches: [dev, 'port/**']
+  push:
+    branches: [dev, 'feature/**', 'experiment/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: py
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install minimal CPU test dependencies
+        run: python -m pip install 'numpy>=2.0,<3' 'pytest>=8,<9'
+      - name: Compile Python sources
+        run: python -m compileall -q spire scripts tests
+      - name: Synthetic protocol and vocabulary checks
+        run: python -m pytest -q tests/test_schema.py tests/test_proto.py tests/test_vocab.py
