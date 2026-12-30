@@ -39,3 +39,74 @@ Acceptance for pilot: successful owner status round-trip, unauthenticated/malfor
 
 ## Optional status-only service at login
 A reviewed systemd user unit is supplied at `py/configs/services/spire-dispatch.service`. It has no --allow-resume flag, no sudo and no system-wide changes. Before enabling, fetch the feature branch, verify the unit and the local Python/gh PATH, stop ONLY the existing foreground status-only dispatch worker (do not stop training or any Codex process), copy the unit under ~/.config/systemd/user/, and run systemctl --user daemon-reload followed by systemctl --user enable --now spire-dispatch.service. Verify is-enabled/is-active and journal; send a fresh status job only after the local service is active. Do not change the training checkout, enable lingering, or install a resume-enabled service. If authentication is unavailable at login, inspect the journal; do not save tokens into the unit. To disable, systemctl --user disable --now spire-dispatch.service. Unit syntax verified in cloud; installation and boot behavior must be verified locally.
+
+## V2 project operations (2026-12-30)
+
+The owner authorized a project manager workflow from the browser, without repeating
+local terminal instructions. The local worker is still not a general shell.
+The status-only worker cannot install or upgrade itself; one local bootstrap is
+required, then routine operations can be requested through the existing PR queue.
+
+New strict actions (each on the second line after `SPIRE_JOB_V1`):
+- `{"action":"capabilities"}`: reports enabled features and whether the sandbox
+  binary is present (not proof sandbox execution works).
+- `{"action":"stage","commit":"<40-character lowercase SHA>"}`: fetch the exact
+  requested commit from the fixed fork into a private, detached staging worktree.
+  No tracked source, training files, or active checkout changes.
+- `{"action":"test","commit":"<SHA>","suite":"dispatch"}` (or `dashboard`):
+  isolated CPU-only tests. Bubblewrap is required; read-only source/system files,
+  disconnected network, no home mount or GPU, private bounded log and CPU/address
+  space limits. No fallback to unsandboxed testing. A successful dashboard suite
+  creates a local receipt for the exact commit.
+- `{"action":"deploy","commit":"<SHA>"}`: explicit fast-forward only to the
+  existing local `port/v0.115.0` checkout, with expected origin URL, no active
+  trainer/host, clean tracked working tree, no ignored/untracked overwrite,
+  no deletes/symlinks, and only project Markdown and Dashboard Pro sources/tests.
+  Dashboard changes require the exact commit's successful local CPU test receipt.
+  It does not push, merge unrelated changes, touch training code, or delete files.
+  Branch and scope are intentionally narrow; conflicting changes fail closed.
+
+Staging, tests and deployment are blocked while any trainer/host is detected.
+Manual concurrent launches/deployments are not supported. No arbitrary shell
+arguments, user-provided paths, remote self-updates or sudo. No secrets or raw
+logs posted to the public PR. Test and staging data remain within the private
+state directory. Do not remove its SQLite database; V2 enrolls existing
+comments again once when project operations are first authorized. A malicious
+or compromised GitHub owner account remains a residual trust risk; revoke the
+service if access should be withdrawn.
+
+### One-time local installation
+
+Fetch the reviewed branch without switching the current checkout. Pin the
+reviewed full commit SHA rather than trusting a moving branch head. Verify
+the existing dispatcher really is status-only, then stop ONLY that dispatcher
+(not a trainer or Codex daemon). If its original user service is enabled,
+disable only that service. The installer refuses to proceed while the old
+dispatcher holds the worker lock, or its old user service is enabled/active.
+Run `py/scripts/install_dispatch_v2.sh` from the exact reviewed commit using
+the full SHA as its sole argument. It extracts the reviewed files, runs the
+offline tests, verifies the user unit, refuses to overwrite existing v2 files,
+and enables the v2 user service at login. No sudo, system package installation,
+checkout switch or training interruption. It preserves the durable queue.
+If installation is interrupted, inspect existing files/service before retrying;
+do not blindly delete them.
+
+Check `systemctl --user is-enabled spire-dispatch-v2.service` and
+`systemctl --user is-active spire-dispatch-v2.service`. Send a fresh
+capabilities/status job and verify the owner-authenticated reply. When idle,
+stage an explicitly approved commit and verify a real sandbox test before
+routine deployment. Stop/disable the v2 unit only when no dispatched training
+is active, with `systemctl --user disable --now spire-dispatch-v2.service`.
+This V2 service does **not** enable GPU resume; previously documented
+SAFE-001/INFRA-004 and hardware gates remain mandatory. New experiment
+launch (separate output directory, pinned checkpoint, compatible config,
+verified cool-down/STOP behavior) is a follow-up, not implemented by V2.
+
+### Verification
+15 offline unit tests passed, including a real temporary Git fast-forward
+and dirty-tree refusal. Shell syntax and systemd unit syntax passed in cloud.
+Bubblewrap execution was blocked by the cloud kernel's namespace restrictions;
+real sandbox execution, service installation, restart and deployment to the
+actual CachyOS checkout remain unverified. No actual training launched or
+changed. Do not claim support on the local machine until separately verified.
+
