@@ -11,3 +11,16 @@ Remaining: local enrollment, status round-trip, local failure-path testing, prof
 
 ## 2026-12-30 status round-trip
 Local worker enrolled; manager posted owner-authenticated status job 8235194432 on PR #2. The local worker returned [worker online; trainer/host active](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8235203674). Status-only communication verified. No training launch, state change, thermal or real-host validation performed. Remote resume remains disabled; complete local gates before enabling it.
+
+## V2 expansion — 2026-12-30
+Owner requested browser-directed local project execution (no repeated manual
+relay). Implemented owner-authenticated exact-commit staging, isolated CPU
+test suites and scoped fast-forward dashboard/docs deployment. V2 user
+service enables these operations, not training. Installation requires one
+local bootstrap; verify capabilities/status, staging and actual bubblewrap
+tests before relying on it. 15 offline checks passed (including temporary
+Git repo deployment); real local service and GPU remain unverified.
+Next: complete SAFE-001/INFRA-004, verify locally bounded resume, then add
+separate experiment/evaluation job profiles with protected checkpoint sources
+and unique run directories. Do not silently enable GPU launch through V2.
+
