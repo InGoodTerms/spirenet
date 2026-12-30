@@ -24,3 +24,6 @@ Next: complete SAFE-001/INFRA-004, verify locally bounded resume, then add
 separate experiment/evaluation job profiles with protected checkpoint sources
 and unique run directories. Do not silently enable GPU launch through V2.
 
+
+## V2 local connection verified — 2026-12-30
+Owner reported installation complete. Browser-issued [capabilities reply](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8235638788) confirmed V2 project and deploy enabled, resume disabled, bubblewrap binary present. [Status reply](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8235651033) confirmed trainer/host active, so no local stage, CPU test, deployment or training request was sent. Connection verified; real sandbox execution, actual deployment, login/reboot behavior and GPU training remain unverified. Recheck status once training is safely idle.
