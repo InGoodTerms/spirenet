@@ -1,6 +1,6 @@
 # INFRA-005 — Restricted local execution queue
 
-Status: ACTIVE — owner-designated next priority; live V2 staging, sandbox and docs deployment verified; unattended GPU execution not enabled.
+Status: ACTIVE — V3 authorized, remote real-GPU launch verified; terminal duration/stop/evaluation and pre-login restart tests pending.
 Goal: let Tyler request verified local operations through GitHub without installing a new OS package or exposing a shell.
 Reason: this browser conversation has GitHub but no local PC execution context. The connected CLI is available locally. Keep raw checkpoints, game files and logs local.
 Dependencies: SAFE-001, INFRA-004, DEC-020, INFRA-003.
@@ -36,3 +36,10 @@ Tyler requests the manager be able to operate the project from this chat without
 
 ## V3 implementation — 2026-12-30
 Added [V3 runbook](../../remote-training-v3.md), local consent installer and user service, strict owner queue actions for profile enrollment, inspection, preflight, distinct experiment, exact managed STOP and real-host evaluation. The owner explicitly approved public aggregate model values only. Local baseline and source checkpoint copies protected; 600 s pilots until clean duration, remote-stop and real evaluation gates, then 8 h maximum. 15+8 offline unit tests, Python/shell/unit syntax verified in cloud; no Torch/game/ROCm available here. GPU and actual V3 service not yet verified. No stable trainer code changed; SAFE-001/INFRA-004 still open broadly. Reviewed installer commit 1ca28d834bc6f21b52a48204dad0ea92294940b9. Owner must authorize local bounded GPU unit once, then manager can send fixed profile enrollment without new local commands.
+
+## V3 local acceptance and next actions — 2026-12-30 17:18 ET
+- [V3 capability](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8236220717), [profile enrollment](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8236228816) and [preflight](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8236242741) verified; protected baseline, checkpoint, host and ROCm checks passed.
+- [600 s launch](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8236250577) verified at 17:12 ET; [inspection](https://github.com/InGoodTerms/spirenet/pull/2#issuecomment-8236284535) v19721 / 82,849,466 samples. No terminal result verified at this snapshot. This is not a new win-rate measurement.
+- Owner requested one 28,800 s ordinary PPO continuation. Existing one-time manager follow-up at 17:25 ET now includes clean duration, explicit remote stop and completed real-host dev evaluation gates, then exactly one 8 h launch from verified latest managed checkpoint if all pass; any missing/failing gate stops progression. No curriculum changes, no duplicate jobs, no original STOP removal.
+- User unit is enabled by installer with Restart=on-failure and default.target. Pre-login startup needs local verification of loginctl Linger and, if not enabled, explicit local `loginctl enable-linger "$USER"` (authorized user, no remote arbitrary shell); GitHub keyring/network availability before login is unverified. Reboot only after idle; verify owner-authenticated fresh capability/status without opening Codex, then record pass. No auto-resume after unexpected shutdown; unresolved inflight marker fails closed.
+- Daily Training Validation Agent now scheduled, with weekly research screening; all agents remain read-only except explicitly authorized manager queue operations. No private artifacts transmitted. Broader SAFE-001/INFRA-004 remain open.
