@@ -34,3 +34,7 @@ resources. Major experimental policy changes begin at
 | DEC-017 | Active | Run production-flag hidden-information and independent game parity validation; passing internal replay and baseline leak tests alone does not establish full fidelity. |
 | DEC-018 | Active | Basic throughput profiling is allowed between sessions now, independent of the 50% A10 research gate. Promote isolated changes only with repeated measured improvement and no material regression; do not change the live trainer. |
 | DEC-019 | Active | Dashboard remains read-only; cache historical input and incrementally tail current metrics. Card analytics remains evaluation-only, opt-in and gated on performance; no extra games for dashboard refresh. |
+
+## DEC-020 — GitHub development and deployment
+Status: Active (Tyler approved 2026-12-30)
+Use GitHub as the committed source of truth. Maintain a dev integration branch, isolated feature/experiment branches, and deliberate promotion to the stable game-version branch between training sessions. The project manager may implement necessary fixes, documentation, tests, dashboard and behavior-preserving improvements; major learning changes, disruptive actions, and checkpoint deletion/reset still require explicit approval. Scheduled specialists remain read-only. Local game assets, weights and raw runs stay local. See [development workflow](DEVELOPMENT.md) and INFRA-003. This operational decision does not change DEC-016 through DEC-019 or the research milestone.

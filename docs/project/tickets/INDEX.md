@@ -24,6 +24,7 @@ One ticket per meaningful task, bug or research idea. Move its Markdown file fro
 | PERF-001 | Backlog — next inter-session benchmark | Actor batching and throughput |
 | PERF-002 | Backlog | Separate learner BF16 experiment |
 | DASH-002 | Backlog | Incremental dashboard metrics cache |
+| STATS-001 | Backlog | Evaluation-only card-level outcome statistics |
 | VAL-004 | Backlog — high | Site-table, version-pinned search and live-game parity evidence |
 
 The earlier dashboard/card-statistics roadmap addendum retains INFRA-002, INFRA-003 and STATS-001; INFRA-004 is the compatibility ticket (provisional INFRA-002 in the audit report). No existing tickets are marked complete by this audit.
