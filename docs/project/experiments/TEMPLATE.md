@@ -1,0 +1,14 @@
+# EXP-NNN — Name
+- Status / ticket / decision:
+- Hypothesis and reason:
+- Game version, Git commit, config snapshots, hardware:
+- Shared starting checkpoint and SHA-256:
+- Control / treatment / one intended difference:
+- Training seeds and allocation / sample budget:
+- Evaluation panels / holdout exclusion:
+- Predeclared success and stop criteria:
+- Actual wall time, samples, decisions, update counts, errors:
+- Paired win rate, confidence interval, mean floor, regressions:
+- Resource usage and caveats:
+- Conclusion / promotion or rollback:
+- Local artifact paths (do not commit raw game files, weights or logs):
