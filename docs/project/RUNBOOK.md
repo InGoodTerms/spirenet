@@ -1,59 +1,34 @@
 # Local runbook (fish)
-Execute commands on Tyler's computer; this document is not a remote control. Confirm the actual path and config before any run. Do not launch concurrent training unless planned.
+Run in Konsole on Tyler's Linux PC, one block at a time. This is not remote execution. No new training is authorized by this file. The previous eight-hour launch is obsolete; use the approved experiment plan and personal Konsole reference for new launch syntax.
 
-## Check status
+## Check status after reboot (read-only)
 ```fish
 cd ~/Projects/spirenet
 git status --short
 pgrep -af 'spire.train|SpireHost'
-ls -lh runs/tyler-ironclad-ab-plain-20261229-195930/ckpt/
-tail -n 20 ~/Downloads/spire-training-v16074.log
+systemctl --user status spire-dashboard.service
 ```
+No process matches may mean idle; verify before any new job. If the service name differs, inspect user units rather than installing another service. Dashboard auto-start and reboot access were owner-confirmed; remote dispatcher status cannot establish the state of a separately launched local audit experiment.
 
-## Current continuation
-Only run if no training is active and new run directory is not already in use; if existing, inspect metrics/checkpoint and resume that run instead of restarting from the old baseline. Confirm backup file before use.
+## Current evidence (read-only)
 ```fish
-cd ~/Projects/spirenet/py
-env HIP_VISIBLE_DEVICES=0 python -B -m spire.train \
-    --config configs/runs/tyler-ironclad-main-v16074.json \
-    --resume \
-    --resume-from ../runs/tyler-ironclad-ab-plain-20261229-195930/ckpt/checkpoint-v16074.pt \
-    --duration 28800 2>&1 | tee ~/Downloads/spire-training-v16074.log
+set run ~/Projects/spirenet-audit-check/runs/ascension-experiment-v19933
+ls -lh "$run/ckpt/latest.pt"
+tail -n 1 "$run/metrics.jsonl"
+cat "$run/sampling.active.json"
 ```
-For an existing continuation, use --resume without --resume-from after verifying latest.pt and STOP status. Duration applies per launch. Read the last event in metrics.jsonl for stop code; fish pipeline exit can be tee's status. Triton nanobind shutdown warnings alone are not proof of success/failure.
+Expected clean final result: v22273, 12602.479s, stop reason duration, code 0. Checkpoint is provisional; preserve its lineage. Prior ordinary validated v19813 lives at ~/Projects/spirenet/runs/dispatch-8240691005/ckpt/latest.pt. Pilot v19933 lives at ~/Projects/spirenet-audit-check/runs/ascension-pilot-v19813/ckpt/latest.pt. Verify identities and freeze named copies before using any mutable latest.pt.
 
-## Dashboard
+## Dashboard and thermal observation
 ```fish
-cd ~/Projects/spirenet/py
-python -B -m spire.dashboard --run ../runs/tyler-ironclad-main-v16074
-xdg-open ~/Projects/spirenet/runs/tyler-ironclad-main-v16074/dashboard.html
+set run ~/Projects/spirenet-audit-check/runs/ascension-experiment-v19933
+test -f "$run/dashboard.html"; and xdg-open "$run/dashboard.html"
+sensors
 ```
-If missing, inspect training log, metrics and process first. Do not restart blindly.
+If missing inspect metrics, service and process; do not restart training to refresh dashboard. Monitoring is not thermal enforcement. Use tested bounded thermal protection for any future unattended run.
 
-## Temperature log (separate terminal)
-```fish
-while true
-    echo "===== "(date "+%Y-%m-%d %H:%M:%S")" ====="
-    sensors
-    sleep 5
-end | tee ~/Downloads/spire-temperatures-v16074.log
-```
-Ctrl+C stops monitor. Check core, hotspot, memory, CPU, thermal throttling and errors.
-
-## Graceful training stop (current run only)
-```fish
-touch ~/Projects/spirenet/runs/tyler-ironclad-main-v16074/STOP
-```
-Only touch after verifying that directory is the intended active run. Wait for processes to exit and checkpoint writes to complete. Inspect final event and save numbered checkpoint; remove STOP only immediately before a deliberate resume of that exact run. Never kill all SpireHost processes indiscriminately.
+## Manual stop only when explicitly requested
+Confirm exact active process, run directory and owner authorization first. For the confirmed active local run, create only its STOP sentinel; wait for final event and checkpoint. Do not touch a completed run merely to test this. Do not remove STOP or resume automatically. Never indiscriminately kill host processes.
 
 ## Evaluation
-From py/, verify wrapper is executable and checkpoint exists. Replace VERSION with actual immutable checkpoint version before running:
-```fish
-env HIP_VISIBLE_DEVICES=0 python -B -m spire.evalpanel eval \
-    --panel tyler-ironclad-a0-v01150-validation \
-    --checkpoint ../runs/tyler-ironclad-main-v16074/ckpt/checkpoint-VERSION.pt \
-    --weights ema --temperature 0 --envs 16 \
-    --host-cmd ~/.local/bin/spirehost-eval.sh \
-    --device cuda:0 --tag tyler-VERSION-validation
-```
-Generate new ascension-specific panels when needed. Preserve JSON summary and seed-level outcomes locally; commit compact summaries only.
+Use pinned identical real host/game/config, immutable checkpoint, greedy EMA and frozen panels with unique tags; check no other GPU work, complete results, zero failures and expected episode counts. A0 validation uses tyler-ironclad-a0-v01150-validation (2048); audit A1/A2 development uses tyler-ironclad-a12-dev (512). Use strict comparator where both results have matching provenance; legacy reports are not retroactively attested. Keep separate sealed holdouts. See VALIDATION.md.
