@@ -10,6 +10,12 @@ Read [status](docs/project/STATUS.md), [roadmap](docs/project/ROADMAP.md), [deci
 4. Run meaningful tests; record actual results and any unverified claims. Do not weaken invariants or change expected results solely to pass tests.
 5. Update status, decisions if changed, ticket and experiment record. Stage explicit paths, inspect staged diff, then commit with a clear message. Do not push without user authorization.
 
+## Project manager gate review
+- Before proposing, launching, resuming, or promoting a training run, reconcile the latest verified checkpoint/evaluation evidence with STATUS, ROADMAP, DECISIONS and ticket dependencies. Explicitly surface any reached or approaching milestone and list unmet gates; do not wait for Tyler to remind us.
+- At milestones, material plan changes, audit findings, or changes to training/evaluation code, obtain an independent auditor review and a training-validation or research review as relevant. Compare their recommendations against the evidence and document accepted/rejected findings and reasons before implementation or launch.
+- Treat a short development evaluation, CPU fixture, local unit test, and real-host full-panel validation as separate evidence. Do not mark a gate complete or silently revise a threshold because a smaller test passed. Propose changes with tradeoffs and obtain Tyler's approval for material departures from the roadmap.
+- Throughout an ongoing experiment, use read-only research/review work in parallel when useful, without starting competing GPU jobs. Give Tyler a concise current gate checklist and next action before reboot or training. Preserve checkpoint/optimizer and record actual results.
+
 ## Invariants
 - Preserve real-game/public-observation fidelity. No hidden draw order, future RNG, unrevealed choices or seed as a policy input. Search/training counterfactuals must use legal observations and appropriately resampled hidden futures.
 - Protect original checkpoints and optimizer state; new experiments use distinct run directories. Never overwrite the sole known good checkpoint.
