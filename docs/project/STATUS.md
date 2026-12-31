@@ -6,6 +6,12 @@
 - **Remote worker:** V3 manual stop, reboot recovery, real evaluation and preflight passed; dashboard working per owner. V3 only authorizes pinned A0 profile. Latest post-experiment status job 8246506906 reported no trainer/host.
 - **Next:** complete A0 legacy metadata guard and remaining audit gates; preserve the owner’s Skittish public-history classification, leave test-only candidate unapplied, then decide whether to promote. Preserve v19813, v19933, v22273 and optimizer. No active training.
 
+## Morning verification — 2026-12-31 Eastern
+- Owner terminal evidence: v22273 full checkpoint loads on CPU with weights_only, counters version/updates 22273, lifetime samples 93,593,188, EMA steps 89,091, zero negative staleness samples; optimizer and EMA present, 63.91 MiB. Versioned checkpoint copy created with no overwrite and byte comparison plus matching SHA-256. Fingerprint retained privately, not published here. This is checkpoint inspection, not proof of optimizer restore in a new training run.
+- Canonical seed audit: 29,074 recorded episodes across dispatch-8240691005 (129 records), ascension pilot (1,440), and mixed experiment (27,505); zero overlaps with each of the two frozen panels, no missing seeds or duplicate panel seeds. Only inspected records, not whole historical lineage.
+- Four result files: 5,120 episodes total, all complete with zero failures and duplicate exact episode keys. Versions, greedy EMA/temperature 0 and RESET 795 match. A1/A2 pair and v22273 A0 explicitly real with matching vocab/catalog hashes; legacy v19813 A0 lacks backend/vocab/catalog metadata. Requested a single new same-panel real evaluation of v19813 under the audited evaluator, not retroactive attestation. No promotion yet.
+- Fresh remote status replied worker v3, no trainer/host detected; status is a point-in-time best-effort observation. No launch dispatched.
+
 ---
 
 # Historical archive — 2026-12-30 (US Eastern; not active launch instructions)
