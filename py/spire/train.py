@@ -2684,9 +2684,12 @@ class SamplingWeights:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(json.dumps({
                 "comment": "training sampling weights; edit and save - the supervisor applies valid changes within "
-                           f"{cfg.sampling_poll_s:.0f} s (see notes/l1-runbook.md)",
+                           f"{cfg.sampling_poll_s:.0f} s. Per-lineup weights override global ascensions; "
+                           "set lineup_ascensions to [] to use global weights for every lineup.",
                 "lineups": [list(x) for x in cfg.episodes.lineups],
-                "ascensions": [list(x) for x in cfg.episodes.ascensions]}, indent=1), encoding="utf-8")
+                "ascensions": [list(x) for x in cfg.episodes.ascensions],
+                "lineup_ascensions": [[name, [list(x) for x in ascs]]
+                                      for name, ascs in cfg.episodes.lineup_ascensions]}, indent=1), encoding="utf-8")
         if not self.poll(force=True):  # an invalid file at start: run with the config's distribution
             self._publish(cfg.episodes, source="config")
 
@@ -2714,10 +2717,20 @@ class SamplingWeights:
         return True
 
     def _publish(self, dist: EpisodeDist, source: str) -> None:
+        # Report the conditional distribution actually used by EpisodeSampler, not just global weights.
+        # The active file is output-only; actors read only the three distribution input fields.
+        dist = validate_distribution({}, self.vocab, dist)
+        overrides = dict(dist.lineup_ascensions)
+        effective = []
+        for name, _ in dist.lineups:
+            weights = overrides.get(name, dist.ascensions)
+            total = sum(w for _, w in weights)
+            effective.append([name, [[asc, w / total] for asc, w in weights]])
         self.version += 1
         self.active = {"version": self.version, "lineups": [list(x) for x in dist.lineups],
                        "ascensions": [list(x) for x in dist.ascensions],
                        "lineup_ascensions": [[name, [list(x) for x in ascs]] for name, ascs in dist.lineup_ascensions],
+                       "effective_lineup_ascensions": effective,
                        "source": source, "t": time.time()}
         tmp = self.active_path.with_name(self.active_path.name + ".tmp")
         tmp.write_text(json.dumps(self.active, indent=1), encoding="utf-8")
