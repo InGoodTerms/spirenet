@@ -16,6 +16,13 @@ Milestones are guidance, not evidence that a curriculum is optimal. Use actual p
 
 For each curriculum change, preserve a baseline, introduce difficulty gradually, measure both new and old difficulties and review regression. No need to wait indefinitely for exact thresholds if data supports an agreed revision; record it in DECISIONS.md.
 
+## Current checkpoint and next gates — 2026-12-31 Eastern
+
+- **A0 25% milestone reached** on the reused 2,048-game development panel: v16074 24.46%, v19813 30.57%, v22273 34.72%. v22273 vs v19813 paired +4.15 pp (p=0.000296659). A1/A2 baseline gains are numerically positive but inconclusive; no claim that mixed training is superior to equal-compute A0-only training.
+- **Sampling verified in isolated research:** 6 local sampler tests, a 10-minute pilot and 3.5-hour experiment; recorded episode mix 80.05%/9.99%/9.97% (includes orderly shutdowns). User explicitly allowed this one research-only experiment with unresolved observation audit; this is not general permission to skip promotion gates. Keep all three checkpoints and optimizer state. No production merge/deployment.
+- **Next near-term:** complete remaining safety, provenance, actual production-flag observation and independent parity verification, classify new ambiguous game mechanics with Tyler, then decide on v22273 promotion. Establish a guarded mixed-profile dispatcher and accurate local-run dashboard/status. Use the 80/10/10 curriculum while advancing toward 50% A0 only after approval of the next session. No new ascension tier until its agreed gate or a documented owner-approved change.
+- **Long-term product:** preserve independent fork and own weights; credible Ironclad A10 then character transfer; statistics and public-information weighted suggestions for a future run helper, with no automatic play requirement. Card analytics evaluation-only; no claims of causal card value from deck composition alone.
+
 ## Phases
 - [x] Fork, port, headless boot, ROCm compatibility.
 - [x] Initial observation, driver, determinism and internal replay validation.
