@@ -1,0 +1,133 @@
+diff --git a/host/SpireHost.Obs/Tests/LeakTests.cs b/host/SpireHost.Obs/Tests/LeakTests.cs
+index 35e2292..5cdb033 100644
+--- a/host/SpireHost.Obs/Tests/LeakTests.cs
++++ b/host/SpireHost.Obs/Tests/LeakTests.cs
+@@ -113,7 +113,16 @@ public sealed class LeakProbe : IEpisodeObserver
+         Add("P01_draw_order", false, DrawOrder);
+         Add("P02_discard_exhaust_order", false, DiscardExhaustOrder);
+         Add("P03_rng_streams", false, RngStreams);
+-        Add("P04_monster_move_state", false, MonsterMoveState);
++        // Forecast uses observed move history and the real rule graph; legacy P04 corrupts both.
++        // In this mode isolate just the hidden monster RNG (P03 also checks it with all other streams).
++        if (_enc.Options.Forecast)
++        {
++            Add("P04_forecast_monster_rng_only", false, MonsterFutureRng);
++        }
++        else
++        {
++            Add("P04_monster_move_state", false, MonsterMoveState);
++        }
+         Add("P05_room_sets", false, RoomSets);
+         Add("P06_grab_bags_odds", false, GrabBagsAndOdds);
+         Add("P07_unopened_card_reward", false, UnopenedCardRewards);
+@@ -182,9 +191,26 @@ public sealed class LeakProbe : IEpisodeObserver
+             st.Applied++;
+             List<(string name, Action apply, Action undo)> items = new List<(string, Action, Action)>(_items);
+             _items.Clear();
+-            byte[] b1 = Encode(ctx, d);
+-            byte[]? s1 = EncodeDrawPrompt(ctx);
+-            undo();
++            byte[] b1;
++            byte[]? s1;
++            try
++            {
++                b1 = Encode(ctx, d);
++                s1 = EncodeDrawPrompt(ctx);
++            }
++            catch (Exception ex)
++            {
++                st.Failed++;
++                if (st.Examples.Count < 6)
++                {
++                    st.Examples.Add($"encode failed during {name}: {ex.GetType().Name}: {ex.Message}");
++                }
++                throw;
++            }
++            finally
++            {
++                undo();
++            }
+             byte[] b2 = Encode(ctx, d);
+             byte[]? s2 = EncodeDrawPrompt(ctx);
+             bool restored = Same(b0, b2) && Same(s0, s2);
+@@ -201,8 +227,15 @@ public sealed class LeakProbe : IEpisodeObserver
+                 foreach ((string item, Action apply, Action undoItem) in items)
+                 {
+                     apply();
+-                    bool differs = !Same(b0, Encode(ctx, d)) || !Same(s0, EncodeDrawPrompt(ctx));
+-                    undoItem();
++                    bool differs;
++                    try
++                    {
++                        differs = !Same(b0, Encode(ctx, d)) || !Same(s0, EncodeDrawPrompt(ctx));
++                    }
++                    finally
++                    {
++                        undoItem();
++                    }
+                     if (differs)
+                     {
+                         culprits.Add(item);
+@@ -563,6 +596,28 @@ public sealed class LeakProbe : IEpisodeObserver
+ 
+     // ---------------------------------------------------------------------------------------------- P4
+ 
++    private Action? MonsterFutureRng(RunContext ctx, Decision d)
++    {
++        CombatState? cs = Combat(ctx);
++        if (cs == null)
++        {
++            return null;
++        }
++        List<Action> undo = new List<Action>();
++        foreach (Creature e in cs._enemies)
++        {
++            MonsterModel? m = e.Monster;
++            if (m == null || !e.IsAlive || m._rng == null)
++            {
++                continue;
++            }
++            Rng old = m._rng;
++            m._rng = new Rng((ulong)_rng.NextInt64());
++            undo.Add(() => m._rng = old);
++        }
++        return Combine(undo);
++    }
++
+     private Action? MonsterMoveState(RunContext ctx, Decision d)
+     {
+         CombatState? cs = Combat(ctx);
+@@ -1683,14 +1738,14 @@ public static class LeakTests
+             EpisodeResult r = session.RunEpisode(spec, new RandomLegalPolicy((ulong)(3300 + k2++)), EpisodeOpts(new EpisodeOptions { MaxPolicyDecisions = combat ? 500 : 400, MaxCombatTurns = 25 }, enc.Options, resetFlags), probe);
+             probe.Every = saved;
+             episodesOk &= r.Abort == null;
+-            episodes.Add(new { scenario = s.name, outcome = r.Outcome.ToString(), r.TruncatedBy, abort = r.Abort?.Signature });
++            episodes.Add(new { scenario = s.name, outcome = r.Outcome.ToString(), r.TruncatedBy, abort = r.Abort?.Signature, abort_message = r.Abort?.Message, abort_type = r.Abort?.ExceptionType });
+         }
+         for (int i = 0; i < runs; i++)
+         {
+             EpisodeSpec spec = new EpisodeSpec { Seed = HostSession.SeedFromLabel(label + ":" + i), Characters = Lineup(i), Ascension = i % 2 == 0 ? 0 : 10 };
+             EpisodeResult r = session.RunEpisode(spec, new RandomLegalPolicy(policySeedBase + (ulong)i), EpisodeOpts(new EpisodeOptions { DebugForcedHp = hp, MaxPolicyDecisions = 2500, MaxCombatTurns = 40 }, enc.Options, resetFlags), probe);
+             episodesOk &= r.Abort == null;
+-            episodes.Add(new { seed = r.Seed, lineup = string.Join("+", spec.Characters), outcome = r.Outcome.ToString(), r.TruncatedBy, floor = r.TotalFloor, abort = r.Abort?.Signature });
++            episodes.Add(new { seed = r.Seed, lineup = string.Join("+", spec.Characters), outcome = r.Outcome.ToString(), r.TruncatedBy, floor = r.TotalFloor, abort = r.Abort?.Signature, abort_message = r.Abort?.Message, abort_type = r.Abort?.ExceptionType });
+         }
+         // every perturbation and every control must have been applied at least once: a leak test that never ran proves nothing
+         bool negativesOk = probe.Stats.Values.Where(s => !s.Control).All(s => s.Failed == 0 && s.Applied > 0);
+@@ -1768,14 +1823,14 @@ public static class LeakTests
+                 options: EpisodeOpts(new EpisodeOptions { MaxPolicyDecisions = 300, MaxCombatTurns = 25 }, enc.Options, resetFlags));
+             probe.Every = savedEvery;
+             episodesOk &= r.Abort == null;
+-            episodes.Add(new { scenario = s.name, outcome = r.Outcome.ToString(), r.TruncatedBy, abort = r.Abort?.Signature });
++            episodes.Add(new { scenario = s.name, outcome = r.Outcome.ToString(), r.TruncatedBy, abort = r.Abort?.Signature, abort_message = r.Abort?.Message, abort_type = r.Abort?.ExceptionType });
+         }
+         for (int i = 0; i < runs; i++)
+         {
+             EpisodeSpec spec = new EpisodeSpec { Seed = HostSession.SeedFromLabel(label + ":" + i), Characters = new[] { DriverCommands.AllCharacters[i % 6] }, Ascension = i % 2 == 0 ? 0 : 10 };
+             EpisodeResult r = session.RunEpisode(spec, new RandomLegalPolicy(policySeedBase + (ulong)i), EpisodeOpts(new EpisodeOptions { DebugForcedHp = hp, MaxPolicyDecisions = 1500, MaxCombatTurns = 40 }, enc.Options, resetFlags), probe);
+             episodesOk &= r.Abort == null;
+-            episodes.Add(new { seed = r.Seed, character = spec.Characters[0], outcome = r.Outcome.ToString(), r.TruncatedBy, floor = r.TotalFloor, abort = r.Abort?.Signature });
++            episodes.Add(new { seed = r.Seed, character = spec.Characters[0], outcome = r.Outcome.ToString(), r.TruncatedBy, floor = r.TotalFloor, abort = r.Abort?.Signature, abort_message = r.Abort?.Message, abort_type = r.Abort?.ExceptionType });
+         }
+         // every perturbation and every control must have been applied at least once: a leak test that never ran proves nothing
+         object chest = ChestAb(session, l, out bool chestOk, structuredRefs, resetFlags);
