@@ -69,6 +69,34 @@ class TestMixed(unittest.TestCase):
             with self.assertRaises(ValueError):
                 d.config_allowed(clone, names, root)
 
+    def test_source_config_disables_historical_ppo_override_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "review"
+            source = Path(td) / "historical"
+            source.mkdir()
+            names = {"panel-a.json": "a"}
+            historical = {"run_name": source.name, "episodes": {**deepcopy(d.MIX), "seeds": "rng"},
+                          "actor": {"reset_flags": 795}, "vocab": "host", "catalog": "host",
+                          "hosts": {"real": True, "real_config": "configs/hosts/linux_lowmem.toml"},
+                          "learner": {"allow_ppo_config_change": True, "micro_tokens": 64},
+                          "ppo": {"ema_decay": 0.99}, "resume_from": "", "max_updates": None}
+            config = source / "config.json"
+            config.write_text(json.dumps(historical))
+            original = config.read_bytes()
+            with patch.object(d, "SOURCE", source), patch.object(d.v3, "last_event"):
+                c = d.source_config(root, names)
+                self.assertIs(c["learner"]["allow_ppo_config_change"], False)
+                self.assertEqual(c["learner"]["micro_tokens"], historical["learner"]["micro_tokens"])
+                self.assertEqual(c["ppo"], historical["ppo"])
+                self.assertEqual(config.read_bytes(), original)
+                c["learner"]["allow_ppo_config_change"] = True
+                with self.assertRaisesRegex(ValueError, "override"):
+                    d.config_allowed(c, names, root)
+                historical["resume_from"] = "other.pt"
+                config.write_text(json.dumps(historical))
+                with self.assertRaisesRegex(ValueError, "override"):
+                    d.source_config(root, names)
+
     def test_inflight_v3_and_v4_block(self):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)

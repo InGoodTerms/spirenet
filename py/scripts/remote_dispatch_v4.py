@@ -270,6 +270,14 @@ def source_config(root, panels):
     # Preserve the model/rewards/PPO etc from the source run. Only fixed operational fields change.
     c.update(run_name="mixed-v4-baseline-template", run_root=str(root / "runs"), duration_s=MAX_SECONDS,
              run_start=0, required_eval_panels=sorted(panels), sampling_file="sampling.json")
+    # Historical runs may have allowed a one-off PPO config change. Never carry
+    # that permission into the new strict profile: the checkpoint/config match
+    # and actual strict optimizer restore are independently checked by CHECK.
+    learner = c.get("learner", {})
+    if not isinstance(learner, dict) or type(learner.get("allow_ppo_config_change", False)) is not bool:
+        raise ValueError("invalid historical PPO override flag")
+    if learner.get("allow_ppo_config_change") is True:
+        learner["allow_ppo_config_change"] = False
     if c.get("episodes", {}).get("lineup_ascensions", []) != []:
         raise ValueError("source had per-lineup overrides")
     # Saved config may omit default empty overrides, but must already be the intended mix.
