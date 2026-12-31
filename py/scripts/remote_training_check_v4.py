@@ -20,6 +20,7 @@ def main():
     ap.add_argument("--panel", type=Path)
     ap.add_argument("--tag")
     ap.add_argument("--stop-file", type=Path)
+    ap.add_argument("--long-check", action="store_true")
     a = ap.parse_args()
     os.environ.pop("SPIRE_REAL_HOST_CONFIG", None)
     if a.root != d.ROOT:
@@ -33,7 +34,9 @@ def main():
         raise ValueError("incomplete registered exclusion scope")
     if cfg.episodes.seeds not in ("rng", "csprng") or cfg.learner.allow_ppo_config_change:
         raise ValueError("unsafe seed or PPO config override")
-    d.config_allowed(d.read_json(a.config), d.panel_manifest(a.root), a.root)
+    if a.long_check and a.mode != "check":
+        raise ValueError("long check cannot launch evaluation")
+    d.config_allowed(d.read_json(a.config), d.panel_manifest(a.root), a.root, long_job=a.long_check)
     preflight_resume(cfg, a.checkpoint)
     flags = ck["extra"].get("actor_reset_flags")
     if flags != 795:
