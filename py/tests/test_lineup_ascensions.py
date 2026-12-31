@@ -80,3 +80,59 @@ def test_weights_file_carries_the_overrides_to_the_actor(vocab: Vocab, tmp_path:
     assert sw.poll() and sw.active["lineup_ascensions"] == []  # removing the key removes the curriculum
     assert sampler.reload()
     assert {j.ascension for j in (sampler.next_job(0) for _ in range(200))} == {0}
+
+
+def test_generated_weights_show_override_and_effective_milestone_mix(vocab: Vocab, tmp_path: Path) -> None:
+    cfg = build(TrainConfig, {"run_name": "milestone", "run_root": str(tmp_path), "sampling_poll_s": 0.0,
+                              "episodes": {"lineups": [["IRONCLAD", 1.0]],
+                                           "ascensions": [[0, 8], [1, 1], [2, 1]],
+                                           "lineup_ascensions": [["IRONCLAD", [[0, 1]]]]}})
+    run = cfg.run_dir
+    run.mkdir(parents=True)
+    metrics = MetricsWriter(run / "metrics.jsonl")
+    try:
+        sw = SamplingWeights(cfg, run, metrics)
+        template = json.loads(sw.path.read_text())
+        assert template["lineup_ascensions"] == [["IRONCLAD", [[0, 1]]]]
+        assert sw.active["effective_lineup_ascensions"] == [["IRONCLAD", [[0, 1.0]]]]
+        sampler = EpisodeSampler(cfg.episodes, vocab, seed=42, weights_file=sw.active_path, poll_s=0.0)
+        assert {sampler.next_job(0).ascension for _ in range(100)} == {0}
+        # An explicit empty list clears the configured override; omission does not.
+        template["lineup_ascensions"] = []
+        time.sleep(0.05)
+        sw.path.write_text(json.dumps(template))
+        assert sw.poll()
+        assert sw.active["effective_lineup_ascensions"] == [["IRONCLAD", [[0, 0.8], [1, 0.1], [2, 0.1]]]]
+        assert sampler.reload()
+        seen = Counter(sampler.next_job(0).ascension for _ in range(10_000))
+        assert set(seen) == {0, 1, 2}
+        for asc, target in ((0, 0.8), (1, 0.1), (2, 0.1)):
+            assert abs(seen[asc] / 10_000 - target) < 0.02, seen
+        # Invalid overrides must not replace the good published state.
+        template["lineup_ascensions"] = [["IRONCLAD", [[2, 0]]]]
+        time.sleep(0.05)
+        sw.path.write_text(json.dumps(template))
+        assert not sw.poll()
+        assert sw.active["effective_lineup_ascensions"] == [["IRONCLAD", [[0, 0.8], [1, 0.1], [2, 0.1]]]]
+    finally:
+        metrics.close()
+
+
+def test_fresh_milestone_config_uses_explicit_lineup_weights(vocab: Vocab, tmp_path: Path) -> None:
+    cfg = build(TrainConfig, {"run_name": "explicit", "run_root": str(tmp_path),
+                              "episodes": {"lineups": [["IRONCLAD", 1.0]], "ascensions": [[0, 1]],
+                                           "lineup_ascensions": [["IRONCLAD", [[0, 8], [1, 1], [2, 1]]]]}})
+    run = cfg.run_dir
+    run.mkdir(parents=True)
+    metrics = MetricsWriter(run / "metrics.jsonl")
+    try:
+        sw = SamplingWeights(cfg, run, metrics)
+        assert json.loads(sw.path.read_text())["lineup_ascensions"] == [["IRONCLAD", [[0, 8], [1, 1], [2, 1]]]]
+        assert sw.active["effective_lineup_ascensions"] == [["IRONCLAD", [[0, 0.8], [1, 0.1], [2, 0.1]]]]
+        sampler = EpisodeSampler(cfg.episodes, vocab, seed=43, weights_file=sw.active_path)
+        seen = Counter(sampler.next_job(0).ascension for _ in range(10_000))
+        assert set(seen) == {0, 1, 2}
+        for asc, target in ((0, 0.8), (1, 0.1), (2, 0.1)):
+            assert abs(seen[asc] / 10_000 - target) < 0.02, seen
+    finally:
+        metrics.close()
