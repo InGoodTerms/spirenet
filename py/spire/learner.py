@@ -2636,7 +2636,7 @@ class Learner:
              migrate_random_ban_input: bool = False,
              migrate_fool_mech: bool = False,
              migrate_crystal_mech: bool = False,
-             migrate_class_deck_mech: bool = False) -> dict[str, Any]:
+             migrate_class_deck_mech: bool = False, restore_cuda_rng: bool = True) -> dict[str, Any]:
         """Restore strictly, with explicit one-time history, seat-symmetry or co-op migration.
 
         Migration is one-way and explicit. Old online/EMA weights and Adam states are preserved;
@@ -2957,7 +2957,7 @@ class Learner:
         self.ret_moments.load(ck["ret_moments"])
         rng = ck["rng"]
         torch.set_rng_state(rng["torch"])
-        if "cuda" in rng and torch.cuda.is_available():
+        if restore_cuda_rng and "cuda" in rng and torch.cuda.is_available():
             saved_cuda = list(rng["cuda"])
             n_dev = torch.cuda.device_count()
             if len(saved_cuda) == n_dev:

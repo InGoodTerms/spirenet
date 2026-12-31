@@ -18,6 +18,7 @@ from spire.evalpanel import (
     make_panel,
     mcnemar_exact,
     paired_compare,
+    compare_results,
     save_panel,
     summarize,
 )
@@ -123,6 +124,8 @@ def test_panel_generation_is_frozen(tmp_path: Path) -> None:
     assert save_panel(p, tmp_path) == path  # identical: fine
     with pytest.raises(FileExistsError):
         save_panel(make_panel("t", 300, ["IRONCLAD"], [0], rng_seed=2), tmp_path)
+    with pytest.raises(FileExistsError, match="configurations"):
+        save_panel(Panel(p.name, p.seeds, p.lineups, (0,)), tmp_path)
     q = make_panel("u", 50, ["IRONCLAD"], [0], exclude=p.seeds)  # CSPRNG
     assert not set(q.seeds) & set(p.seeds) and q.generator["source"] == "csprng"
 
@@ -137,6 +140,9 @@ def test_summary_counts_failures_and_paired_compare() -> None:
     assert s["all"]["n"] == 10 and s["all"]["wins"] == 6 and s["all"]["win_rate"] == 0.6
     assert s["IRONCLAD|A0"]["failures"] == {"lost": 1}
     b = _records(["win", "loss", "win", "win", "loss", "loss", "win", "win", "loss", "win"])
+    with pytest.raises(ValueError, match="failed episode"):
+        paired_compare(a, b)
+    a[-1]["result"] = "loss"
     c = paired_compare(a, b)["all"]
     assert (c["pairs"], c["both"], c["a_only"], c["b_only"], c["neither"]) == (10, 3, 3, 3, 1)
     assert c["p_mcnemar"] == 1.0 and c["diff"] == 0.0 and c["a_rate"] == 0.6
@@ -146,11 +152,11 @@ def test_evaluate_on_fake_hosts_is_reproducible(vocab: Vocab, tmp_path: Path) ->
     panel = Panel("fakepanel", tuple(make_panel("x", 12, ["IRONCLAD"], [0], rng_seed=3).seeds),
                   ("IRONCLAD", "SILENT+DEFECT"), (0, 10))
     tok = Tokenizer(vocab)
-    cfg = FakeHostConfig(mean_decisions=30, hashes=False)
+    cfg = FakeHostConfig(mean_decisions=30, hashes=False, abort_prob=0.0)
 
     def run(tag: str, seed: int) -> dict:
         hosts = [FakeHost(vocab, seed=10 + i, config=cfg) for i in range(5)]
-        res, path = evaluate(panel, UniformPolicy(seed), tok, hosts, tag=tag, policy_info={"kind": "uniform"},
+        res, path = evaluate(panel, UniformPolicy(seed), tok, hosts, tag=tag, policy_info={"kind": "uniform", "backend": "fake-in-process"},
                              out_dir=tmp_path)
         assert path.exists() and (tmp_path / "fakepanel" / f"{tag}.episodes.jsonl").exists()
         assert len(res.episodes) == 48 and res.summary["all"]["n"] == 48
@@ -163,6 +169,7 @@ def test_evaluate_on_fake_hosts_is_reproducible(vocab: Vocab, tmp_path: Path) ->
     assert {key(e): e["result"] for e in r1["episodes"]} == {key(e): e["result"] for e in r2["episodes"]}
     cmp = paired_compare(load_episodes(tmp_path / "fakepanel" / "a.json"),
                          load_episodes(tmp_path / "fakepanel" / "b.episodes.jsonl"))
+    assert compare_results(r1, r2)["backend"] == "fake-in-process"
     assert cmp["all"]["pairs"] == 48 and cmp["all"]["a_only"] == cmp["all"]["b_only"] == 0
 
 

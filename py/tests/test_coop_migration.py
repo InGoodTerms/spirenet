@@ -264,11 +264,19 @@ def test_cli_requires_resume_and_enabled_architecture(tmp_path: Path, monkeypatc
 
 def test_one_time_flag_cleared_in_persisted_resume_config(tmp_path: Path) -> None:
     from spire import train
-    cfg = train.TrainConfig(run_root=str(tmp_path), run_name="migration", migrate_coop_features=True,
-                            tokenizer=TokenizerConfig(coop_features=True, mend_target=True))
+    from dataclasses import replace
+    from test_train import small_config
+    source = small_config(tmp_path, "migration")
+    vocab, catalog = train.load_vocab(source)
+    tok = Tokenizer(vocab, source.tokenizer)
+    Learner(train.build_net(source, tok, catalog), tok, source.ppo, device="cpu").save(
+        source.run_dir / "ckpt" / "latest.pt", extra=train.checkpoint_extra(source, vocab, catalog))
+    cfg = replace(source, migrate_coop_features=True,
+                  tokenizer=TokenizerConfig(coop_features=True, mend_target=True))
     supervisor = train.Supervisor(cfg, resume=True)
     for writer in (supervisor.metrics, supervisor.agg.episodes, supervisor.agg.errors):
         writer.close()
+    supervisor._release_run_lock()
     saved = train.load_config(cfg.run_dir / "config.json")
     assert not saved.migrate_coop_features
     assert saved.tokenizer.coop_features and saved.tokenizer.mend_target

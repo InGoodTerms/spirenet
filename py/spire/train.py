@@ -32,6 +32,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
+import stat
 import multiprocessing as mp
 import os
 import queue
@@ -90,6 +92,7 @@ from .metrics import (
 )
 from .critic import CriticConfig, carries_hidden, training_reset_flags
 from .model import PRESETS, ModelConfig, SpireNet, model_config_dict
+from .panel_exclusions import read_panel_seeds, registered_panel_seeds
 from .pipes import new_mux
 from .plans import PlanLibrary, merge_plan_reports
 from .random_ban import RandomBanConfig, merge_random_ban_reports
@@ -332,6 +335,7 @@ class TrainConfig:
     heartbeat_timeout_s: float = 120.0
     max_actor_restarts: int = 20
     eval: EvalSection = field(default_factory=EvalSection)
+    required_eval_panels: tuple[str, ...] = ()  # locally registered filenames under eval/panels
     # practice fights (spire.gym, notes/gym/practice-spec.md): the last practice.actors actor slots fork RESAMPLE
     # copies of their games at the first decision of every fight (by measured difficulty); off with actors = 0.
     # Practice hosts: practice.host_config (a --search server of the dist of hosts.real_config), stdio transport
@@ -762,6 +766,8 @@ def check_random_ban(cfg: TrainConfig) -> None:
 
 def config_dict(cfg: TrainConfig) -> dict[str, Any]:
     d: dict[str, Any] = json.loads(json.dumps(asdict(cfg)))
+    if not cfg.required_eval_panels:  # do not change serialization of unregistered legacy configs
+        del d["required_eval_panels"]
     if not cfg.practice.enabled:  # a run without practice has the config.json it had before practice existed
         del d["practice"]
     else:
@@ -1044,6 +1050,212 @@ def checkpoint_extra(cfg: TrainConfig, vocab: Vocab, catalog: Catalog | None) ->
     return out
 
 
+# Reserve the destination before its first mutation. Never unlink the lock file:
+# another process may already hold its inode. Windows and POSIX locks are released
+# by the OS when the owning process dies.
+_RUN_LOCK = ".spire-run.lock"
+
+
+def resume_load_kwargs(cfg: TrainConfig) -> dict[str, Any]:
+    return {
+        "allow_config_change": cfg.learner.allow_ppo_config_change,
+        **{f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)
+           if f.name.startswith("migrate_") or f.name in ("rules_free", "reset_seat_symmetry_optimizer")},
+    }
+
+
+def validate_run_paths(cfg: TrainConfig, resume: bool) -> Path | None:
+    """Read-only destination/source check. A branch from an external source must be new."""
+    run_dir = cfg.run_dir
+    if run_dir.is_symlink() or (run_dir.exists() and not run_dir.is_dir()):
+        raise ValueError(f"{run_dir}: run destination must be a directory, not a link")
+    # The mutable directories must not alias another lineage.
+    if run_dir.exists():
+        for artifact in run_dir.iterdir():
+            if artifact.is_symlink():
+                raise ValueError(f"{artifact}: refusing linked run artifacts")
+    opts = resume_load_kwargs(cfg)
+    if not resume and (cfg.resume_from or any(v for k, v in opts.items() if k != "allow_config_change")):
+        raise ValueError("resume_from and checkpoint migrations require --resume")
+    src = Path(cfg.resume_from) if cfg.resume_from else run_dir / "ckpt" / "latest.pt"
+    if resume and (src.is_symlink() or not src.is_file()):
+        raise FileNotFoundError(f"{src}: --resume requires an existing regular checkpoint")
+    continuing = resume and src.resolve().parent == (run_dir / "ckpt").resolve()
+    if not continuing and run_dir.exists() and any(
+        p.name != _RUN_LOCK for p in run_dir.iterdir()
+    ):
+        raise FileExistsError(f"{run_dir}: fresh or branched output must be empty")
+    return src if resume else None
+
+
+def acquire_run_lock(run_dir: Path) -> Any:
+    lock_path = run_dir / _RUN_LOCK
+    if lock_path.is_symlink():
+        raise ValueError(f"{lock_path}: refusing linked lock file")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    lock = os.fdopen(fd, "r+b")
+    try:
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ValueError(f"{lock_path}: lock file must be regular")
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock.close()
+        raise RuntimeError(f"{run_dir}: another supervisor holds the run lock, or locking failed") from exc
+    except BaseException:
+        lock.close()
+        raise
+    return lock
+
+
+def checkpoint_identity(src: Path) -> tuple[int, int, int, int, int]:
+    st = src.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def preflight_resume(cfg: TrainConfig, src: Path) -> None:
+    """Read-only CPU restore of the actual checkpoint, without a publisher or CUDA context.
+
+    Ordinary resumes require matching metadata. Explicit migrations keep the existing
+    Learner.load migration rules, since their model/tokenizer metadata intentionally changes.
+    """
+    vocab, catalog = load_vocab(cfg)
+    opts = resume_load_kwargs(cfg)
+    migration = any(v for k, v in opts.items() if k not in ("allow_config_change", "reset_seat_symmetry_optimizer"))
+    want = checkpoint_extra(cfg, vocab, catalog)
+    ck = torch.load(src, map_location="cpu", weights_only=True)
+    if not isinstance(ck, dict) or type(ck.get("format")) is not int or ck["format"] != 1:
+        raise ValueError(f"{src}: not a format-1 learner checkpoint")
+    for key in ("config", "model", "ema", "optimizer", "counters", "ret_moments", "rng", "extra"):
+        if not isinstance(ck.get(key), Mapping):
+            raise ValueError(f"{src}: missing or invalid checkpoint {key}")
+    for key in ("version", "updates", "samples_seen", "ema_steps"):
+        if migration and key == "ema_steps" and key not in ck["counters"]:
+            continue  # Learner.load explicitly supports old pre-EMA-warmup checkpoints.
+        value = ck["counters"].get(key)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{src}: invalid checkpoint counter {key}")
+    opt = ck["optimizer"]
+    groups = opt.get("param_groups")
+    if not isinstance(groups, list) or not groups or not isinstance(opt.get("state"), Mapping):
+        raise ValueError(f"{src}: invalid optimizer groups/state")
+    ids = []
+    for group in groups:
+        if not isinstance(group, Mapping) or not isinstance(group.get("params"), list):
+            raise ValueError(f"{src}: invalid optimizer parameter group")
+        ids.extend(group["params"])
+    if (any(type(i) is not int for i in ids) or len(ids) != len(set(ids))
+            or set(opt["state"]) - set(ids) or any(not isinstance(st, Mapping) for st in opt["state"].values())):
+        raise ValueError(f"{src}: invalid optimizer parameter IDs/state")
+    del opt, groups
+    moments = ck["ret_moments"]
+    if (type(moments.get("n")) is not int or moments["n"] < 0
+            or not math.isfinite(moments["mean"]) or not math.isfinite(moments["m2"]) or moments["m2"] < 0):
+        raise ValueError(f"{src}: invalid return moments")
+    if "cuda" in ck["rng"] and (
+        not isinstance(ck["rng"]["cuda"], (list, tuple)) or not all(
+            isinstance(v, torch.Tensor) and v.dtype == torch.uint8 and v.ndim == 1 and v.numel() > 0
+            for v in ck["rng"]["cuda"]
+        )
+    ):
+        raise ValueError(f"{src}: invalid CUDA RNG metadata")
+    saved = ck["extra"]
+    for key in ("vocab_hash", "catalog_hash"):
+        if type(saved.get(key)) is not int or saved[key] != want[key]:
+            raise ValueError(f"{src}: checkpoint {key} does not match run resources")
+    # Parsing both also rejects malformed/unknown metadata fields before mutations.
+    saved_model = build(ModelConfig, saved["model_config"])
+    saved_tok = build(TokenizerConfig, saved["tokenizer"])
+    if saved_model is None or saved_tok is None:
+        raise ValueError(f"{src}: missing model/tokenizer checkpoint metadata")
+    # Permit only the metadata deltas described by a selected migration; the actual
+    # tensor/optimizer transform is still handled by Learner.load. An offline
+    # migration that has already rewritten its metadata can match exactly.
+    model_keys = set()
+    tok_keys = set()
+    reset_mask = 0
+    for flag, models, tokenizers, bits in (
+        ("migrate_public_history", (), ("public_history",), 0),
+        ("migrate_seat_symmetry", ("seat_symmetry",), (), 0),
+        ("migrate_coop_features", (), ("coop_features", "mend_target"), 0),
+        ("migrate_forecast", (), ("forecast",), ResetFlag.FORECAST),
+        ("migrate_calc", (), ("calc",), ResetFlag.CALC | ResetFlag.TARGET_PREVIEWS),
+        ("migrate_inputs2", (), INPUTS2_KEYS, ResetFlag.MAP_IN_COMBAT),
+        ("migrate_rules", (), ("rules_mode",), 0),
+        ("rules_free", (), ("rules_mode",), 0),
+        ("migrate_critic", ("critic",), (), 0),
+        ("migrate_plan", ("plan_slots",), (), 0),
+        ("migrate_structured_obs", ("structured_obs",), ("structured_obs",), ResetFlag.STRUCTURED_REFS),
+        ("migrate_public_inputs_v2", ("public_inputs_v2",), ("public_inputs_v2",), ResetFlag.PUBLIC_INPUTS_V2),
+        ("migrate_random_ban_input", ("random_ban_input",), (), 0),
+        ("migrate_fool_mech", ("fool_mech",), (), 0),
+        ("migrate_crystal_mech", ("crystal_mech",), (), 0),
+        ("migrate_class_deck_mech", ("class_deck_mech",), (), 0),
+    ):
+        if opts[flag]:
+            model_keys.update(models)
+            tok_keys.update(tokenizers)
+            reset_mask |= int(bits)
+    target_model = cfg.model.config()
+    if any(getattr(saved_model, f.name) != getattr(target_model, f.name)
+           for f in dataclasses.fields(ModelConfig) if f.name not in model_keys):
+        raise ValueError(f"{src}: checkpoint model_config does not match run")
+    if any(getattr(saved_tok, f.name) != getattr(cfg.tokenizer, f.name)
+           for f in dataclasses.fields(TokenizerConfig) if f.name not in tok_keys):
+        raise ValueError(f"{src}: checkpoint tokenizer does not match run")
+    saved_reset = saved.get("actor_reset_flags")
+    if type(saved_reset) is not int or (saved_reset ^ want["actor_reset_flags"]) & ~reset_mask:
+        raise ValueError(f"{src}: checkpoint actor_reset_flags do not match run")
+    expected_inputs2 = config_before(cfg.tokenizer) if cfg.migrate_inputs2 else cfg.tokenizer
+    if any(getattr(saved_tok, k) != getattr(expected_inputs2, k) for k in INPUTS2_KEYS):
+        raise ValueError(f"{src}: checkpoint inputs2 configuration does not match run")
+    with torch.random.fork_rng(devices=[]):
+        # Match the learner's birth seed without scheduling a CUDA RNG restore.
+        torch.set_rng_state(torch.Generator(device="cpu").manual_seed(cfg.seed).get_state())
+        tok = Tokenizer(vocab, cfg.tokenizer)
+        ppo = dataclasses.replace(cfg.ppo, micro_tokens=cfg.learner.micro_tokens) if cfg.learner.micro_tokens else cfg.ppo
+        if ppo.exit_coef > 0.0 and ppo.exit_dir and not Path(ppo.exit_dir).is_absolute():
+            ppo = dataclasses.replace(ppo, exit_dir=str(cfg.run_dir / ppo.exit_dir))
+        net = build_net(cfg, tok, catalog)
+        source_net = net if not migration else SpireNet(Tokenizer(vocab, saved_tok).layout, saved_model, catalog)
+        expected_state = source_net.state_dict()
+        for name in ("model", "ema"):
+            state = ck[name]
+            if state.keys() != expected_state.keys():
+                raise ValueError(f"{src}: checkpoint {name} tensor keys differ from model")
+            for key, expected in expected_state.items():
+                value = state[key]
+                if not isinstance(value, torch.Tensor) or value.shape != expected.shape or value.dtype != expected.dtype:
+                    raise ValueError(f"{src}: checkpoint {name}.{key} tensor shape/dtype differs")
+                if value.is_floating_point() and not bool(torch.isfinite(value).all()):
+                    raise ValueError(f"{src}: checkpoint {name}.{key} contains nonfinite values")
+        del source_net, expected_state, state, value
+        # Free the first deserialization before the exact loader reads the file.
+        del ck
+        teacher, teacher_hash = (load_teacher(ppo.kickstart.teacher, tok, catalog, cfg.model.config())
+                                 if ppo.kickstart.on else (None, ""))
+        learner = Learner(net, tok, ppo, device="cpu", fast=False, teacher=teacher, teacher_sha256=teacher_hash,
+                          release_file=cfg.run_dir / "KICK_RELEASE" if ppo.kickstart.on else None)
+        learner.load(src, restore_cuda_rng=False, **opts)
+        # Optimizer.load_state_dict checks group lengths but defers moment shapes until step().
+        for param, state in learner.opt.state.items():
+            if state:
+                for key in ("exp_avg", "exp_avg_sq"):
+                    if key not in state or state[key].shape != param.shape:
+                        raise ValueError(f"{src}: invalid optimizer {key} shape")
+                if "step" not in state or state["step"].numel() != 1:
+                    raise ValueError(f"{src}: invalid optimizer step")
+                if "max_exp_avg_sq" in state and state["max_exp_avg_sq"].shape != param.shape:
+                    raise ValueError(f"{src}: invalid optimizer max_exp_avg_sq shape")
+                if any(isinstance(v, torch.Tensor) and v.is_floating_point() and not bool(torch.isfinite(v).all())
+                       for v in state.values()):
+                    raise ValueError(f"{src}: optimizer state contains nonfinite values")
+
+
 def fake_host_command(fake: FakeHostConfig, seed: int, latency_ms: float = 0.0) -> tuple[str, ...]:
     args = [sys.executable, "-B", str(FAKE_HOST_SCRIPT), "--serve", "--seed", str(seed),
             "--win-prob", str(fake.win_prob), "--mean-decisions", str(fake.mean_decisions),
@@ -1098,25 +1310,19 @@ def make_hosts(sec: HostSection, n: int, *, seed: int, log_dir: Path, name: str,
 
 
 def eval_panel_seeds(cfg: TrainConfig) -> frozenset[str]:
-    """Seeds of the periodic-evaluation panel when it lives outside ``eval/panels`` (a path in ``eval.panel``)."""
+    """Read the active externally named periodic panel, after ensure_eval_panel."""
     ev = cfg.eval
-    if not ev.enabled or not ev.panel.endswith(".json") or not Path(ev.panel).exists():
+    if not ev.enabled or not ev.panel.endswith(".json"):
         return frozenset()
-    try:
-        return frozenset(json.loads(Path(ev.panel).read_text(encoding="utf-8")).get("seeds", []))
-    except (OSError, json.JSONDecodeError):
-        return frozenset()
+    path = Path(ev.panel)
+    if cfg.topology == "threads" and not path.exists() and not path.is_symlink():
+        return frozenset()  # periodic evaluation is disabled in threads topology
+    return read_panel_seeds(path)
 
 
-def panel_seeds(directory: Path = PANEL_DIR) -> frozenset[str]:
-    """Every seed of every evaluation panel (excluded from training)."""
-    out: set[str] = set()
-    for p in sorted(directory.glob("*.json")) if directory.exists() else []:
-        try:
-            out.update(json.loads(p.read_text(encoding="utf-8")).get("seeds", []))
-        except (OSError, json.JSONDecodeError):
-            continue
-    return frozenset(out)
+def panel_seeds(directory: Path = PANEL_DIR, *, required: tuple[str, ...] = ()) -> frozenset[str]:
+    """Registered validation panels, canonicalized and fail-closed on invalid input."""
+    return registered_panel_seeds(directory, required)
 
 
 class Beat:
@@ -1298,7 +1504,9 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                              barrier=barrier)
         # the seed stream includes the run's start count: a resumed run never replays the episodes of an earlier
         # start (py-review 5.6)
-        excluded_seeds = panel_seeds() | eval_panel_seeds(cfg)
+        excluded_seeds = panel_seeds(required=cfg.required_eval_panels) | eval_panel_seeds(cfg)
+        if excluded_seeds and cfg.episodes.seeds == "host":
+            raise ValueError("validation panel exclusions require actor-controlled episode seeds")
         sampler = EpisodeSampler(cfg.episodes, vocab, seed=(cfg.seed, slot, incarnation, cfg.run_start),
                                  exclude=excluded_seeds,
                                  weights_file=run_dir / "sampling.active.json",
@@ -1448,6 +1656,11 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
     check_dual(cfg)
     check_acting(cfg)
     check_confident(cfg)
+    # The supervisor already validated the resume; never silently fall back if it disappeared.
+    ckpt = cfg.run_dir / "ckpt" / "latest.pt"
+    src = Path(cfg.resume_from) if cfg.resume_from else ckpt
+    if resume and (src.is_symlink() or not src.is_file()):
+        raise FileNotFoundError(f"{src}: --resume requires an existing regular checkpoint")
     ls = cfg.learner
     gcp = gc_policy() if cfg.topology == "processes" else None  # settled after the first completed update
     placed = apply_placement(ls.priority, ls.cpus) if cfg.topology == "processes" else {}
@@ -1489,56 +1702,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                       rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
                                      cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
                       plan_k=plan_lib.k if plan_lib is not None else 0)
-    ckpt = run_dir / "ckpt" / "latest.pt"
-    src = Path(cfg.resume_from) if cfg.resume_from else ckpt
-    if resume and cfg.resume_from and not src.exists():
-        raise FileNotFoundError(f"--resume-from {src}: no such checkpoint")
-    if cfg.migrate_public_history:
-        assert resume and src.is_file(), "public-history migration requires an existing resume checkpoint"
-    if cfg.migrate_seat_symmetry:
-        assert resume and src.is_file(), "seat-symmetry migration requires an existing resume checkpoint"
-    if cfg.migrate_coop_features:
-        assert resume and src.is_file(), "co-op migration requires an existing resume checkpoint"
-    if cfg.migrate_forecast:
-        assert resume and src.is_file(), "forecast migration requires an existing resume checkpoint"
-    if cfg.migrate_calc:
-        assert resume and src.is_file(), "calc migration requires an existing resume checkpoint"
-    if cfg.migrate_inputs2:
-        assert resume and src.is_file(), "inputs2 migration requires an existing resume checkpoint"
-    if cfg.migrate_rules or cfg.rules_free:
-        assert resume and src.is_file(), "a rules-mode change requires an existing resume checkpoint"
-    if cfg.migrate_critic:
-        assert resume and src.is_file(), "critic migration requires an existing resume checkpoint"
-    if cfg.migrate_plan:
-        assert resume and src.is_file(), "plan migration requires an existing resume checkpoint"
-    if cfg.migrate_structured_obs:
-        assert resume and src.is_file(), "structured_obs migration requires an existing resume checkpoint"
-    if cfg.migrate_public_inputs_v2:
-        assert resume and src.is_file(), "public_inputs_v2 migration requires an existing resume checkpoint"
-    if cfg.migrate_random_ban_input:
-        assert resume and src.is_file(), "random-ban-input migration requires an existing resume checkpoint"
-    if cfg.migrate_fool_mech:
-        assert resume and src.is_file(), "fool_mech migration requires an existing resume checkpoint"
-    if cfg.migrate_crystal_mech:
-        assert resume and src.is_file(), "crystal_mech migration requires an existing resume checkpoint"
-    if cfg.migrate_class_deck_mech:
-        assert resume and src.is_file(), "class_deck_mech migration requires an existing resume checkpoint"
-    if resume and src.exists():
-        ck_extra = learner.load(src, allow_config_change=cfg.learner.allow_ppo_config_change,
-                                migrate_public_history=cfg.migrate_public_history,
-                                migrate_seat_symmetry=cfg.migrate_seat_symmetry,
-                                migrate_coop_features=cfg.migrate_coop_features,
-                                migrate_forecast=cfg.migrate_forecast, migrate_calc=cfg.migrate_calc,
-                                migrate_inputs2=cfg.migrate_inputs2, migrate_rules=cfg.migrate_rules,
-                                rules_free=cfg.rules_free,
-                                reset_seat_symmetry_optimizer=cfg.reset_seat_symmetry_optimizer,
-                                migrate_critic=cfg.migrate_critic, migrate_plan=cfg.migrate_plan,
-                                migrate_structured_obs=cfg.migrate_structured_obs,
-                                migrate_public_inputs_v2=cfg.migrate_public_inputs_v2,
-                                migrate_random_ban_input=cfg.migrate_random_ban_input,
-                                migrate_fool_mech=cfg.migrate_fool_mech,
-                                migrate_crystal_mech=cfg.migrate_crystal_mech,
-                                migrate_class_deck_mech=cfg.migrate_class_deck_mech)
+    if resume:
+        ck_extra = learner.load(src, **resume_load_kwargs(cfg))
         # the inputs2 keys are the checkpoint's (older checkpoints: their defaults), or its migration's source state
         # (notes/inputs2/contract.md 1)
         saved_tok = build(TokenizerConfig, ck_extra["tokenizer"])
@@ -2341,17 +2506,50 @@ class Supervisor:
         check_hard_case(cfg)
         check_random_ban(cfg)
         check_potion_exploration(cfg)
+        # Verify registered panels before reserving or modifying a run. The periodic
+        # evaluator may deliberately create its external panel later, before actors.
+        exclusions = panel_seeds(required=cfg.required_eval_panels)
+        if cfg.eval.enabled and cfg.eval.panel.endswith(".json"):
+            external = Path(cfg.eval.panel)
+            if external.exists() or external.is_symlink():
+                exclusions |= read_panel_seeds(external)
+        if cfg.episodes.seeds == "host" and (exclusions or (cfg.eval.enabled and cfg.topology == "processes")):
+            raise ValueError("validation panel exclusions require actor-controlled episode seeds")
+        self._run_lock = None
+        src = validate_run_paths(cfg, resume)
+        identity = checkpoint_identity(src) if src is not None else None
+        if src is not None:
+            preflight_resume(cfg, src)
+            if checkpoint_identity(src) != identity:
+                raise RuntimeError(f"{src}: checkpoint changed during preflight")
+        cfg.run_dir.mkdir(parents=True, exist_ok=True)
+        self._run_lock = acquire_run_lock(cfg.run_dir)
+        try:
+            # Repeat the path/identity checks while holding the destination lock.
+            validate_run_paths(cfg, resume)
+            if src is not None and checkpoint_identity(src) != identity:
+                raise RuntimeError(f"{src}: checkpoint changed before destination was reserved")
+            self._initialize(cfg, resume, plan_lib)
+        except BaseException:
+            self._release_run_lock()
+            raise
+
+    def _release_run_lock(self) -> None:
+        if getattr(self, "_run_lock", None) is not None:
+            self._run_lock.close()
+            self._run_lock = None
+
+    def _initialize(self, cfg: TrainConfig, resume: bool, plan_lib: PlanLibrary | None) -> None:
         self.cfg = cfg
         self.resume = resume
         self.run_dir = cfg.run_dir
-        self.run_dir.mkdir(parents=True, exist_ok=True)
+        state_path = self.run_dir / "train_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8")) if resume and state_path.exists() else {}
         # Actors must wait for this learner's first publication, including when resuming an older checkpoint.
         weights = self.run_dir / "weights"
         (weights / "LATEST").unlink(missing_ok=True)
         for acting in weights.glob("acting-*.pt"):
             acting.unlink()
-        state_path = self.run_dir / "train_state.json"
-        state = json.loads(state_path.read_text(encoding="utf-8")) if resume and state_path.exists() else {}
         if not resume:
             for name in ("metrics.jsonl", "episodes.jsonl", "errors.jsonl", "train_state.json", "sampling.active.json",
                          "practice_episodes.jsonl", "scout_episodes.jsonl", "scout_boss_doors.jsonl",
@@ -2416,6 +2614,14 @@ class Supervisor:
         self.stop_reason = self.stop_reason or reason
 
     def run(self) -> int:
+        if self._run_lock is None:
+            raise RuntimeError("supervisor run lock is not held")
+        try:
+            return self._run_locked()
+        finally:
+            self._release_run_lock()
+
+    def _run_locked(self) -> int:
         cfg = self.cfg
         if cfg.hosts.real and (cfg.model.config().tactical_mech or cfg.model.config().class_deck_mech):
             require_localization_tables()

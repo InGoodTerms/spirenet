@@ -7,8 +7,10 @@
 * :func:`evaluate` plays a panel with a policy (EMA weights of a checkpoint by default, greedy or
   with a temperature) on real or fake hosts through :class:`spire.actor.Actor` in eval mode.
   Every episode is appended to ``<result>.episodes.jsonl`` as it ends; the summary goes to
-  ``eval/results/<panel>/<tag>.json``. Failures (aborted / lost / ERROR / overflow) stay in the
-  denominator: the reported win rate is wins / all episodes.
+  ``eval/results/<panel>/<tag>.json``. Result tags are single-use, including interrupted rounds.
+  Failures (aborted / lost / ERROR / overflow) stay in the
+  diagnostic denominator: the reported win rate is wins / all episodes. Incomplete or failed
+  results are ineligible for formal paired or sequential claims.
 * Statistics: Wilson intervals (two-sided, and the one-sided lower bound for "rate > target"
   claims), McNemar's exact test for two checkpoints on the same panel (pairs by seed and
   configuration), Wald's SPRT for sequential claims.
@@ -16,7 +18,7 @@
 CLI::
 
     python -B -m spire.evalpanel make --name dev-a0 --seeds 512 --lineups IRONCLAD SILENT --asc 0
-    python -B -m spire.evalpanel eval --panel dev-a0 --checkpoint runs/x/ckpt/latest.pt [--fake]
+    python -B -m spire.evalpanel eval --panel dev-a0 --checkpoint runs/x/ckpt/latest.pt --fake
     python -B -m spire.evalpanel compare A.json B.json
     python -B -m spire.evalpanel sprt result.json --p0 0.9 --p1 0.95
 """
@@ -24,9 +26,12 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
+import os
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -40,12 +45,14 @@ from .actor import (
     ActorConfig,
     EpisodeJob,
     JobList,
+    MAX_ASCENSION,
     Policy,
     TorchPolicy,
     UniformPolicy,
     canonical_seed,
     parse_lineup,
     random_seed,
+    seed_to_wire,
 )
 from .host import Host, real_host_spec
 from .metrics import EpisodeRecord, JsonlWriter, canonical_lineup, lineup_key, read_jsonl, wilson_interval, wilson_lower
@@ -61,7 +68,7 @@ from .vocab import Catalog, Vocab, make_synthetic_catalog, make_synthetic_vocab
 PANEL_DIR = REPO / "eval" / "panels"
 RESULT_DIR = REPO / "eval" / "results"
 __all__ = ["Panel", "make_panel", "save_panel", "load_panel", "evaluate", "summarize", "paired_compare",
-           "mcnemar_exact", "SPRT", "wilson_interval", "wilson_lower", "load_policy_net", "load_catalog"]
+           "compare_results", "validate_complete_result", "mcnemar_exact", "SPRT", "wilson_interval", "wilson_lower", "load_policy_net", "load_catalog"]
 
 
 # =========================================================================== panels
@@ -79,6 +86,18 @@ class Panel:
     def __post_init__(self) -> None:
         lineups = tuple(canonical_lineup(lineup) for lineup in self.lineups)
         assert len(set(lineups)) == len(lineups), "duplicate canonical panel lineups"
+        seeds = tuple(canonical_seed(s) for s in self.seeds)
+        if not seeds or not lineups or not self.ascensions:
+            raise ValueError("panel needs seeds, lineups and ascensions")
+        if len(set(seeds)) != len(seeds):
+            raise ValueError("duplicate canonical panel seeds")
+        for seed in seeds:
+            seed_to_wire(seed)  # validate exact host seed grammar
+        if any(type(a) is not int or not 0 <= a <= MAX_ASCENSION for a in self.ascensions):
+            raise ValueError("invalid panel ascensions")
+        if len(set(self.ascensions)) != len(self.ascensions):
+            raise ValueError("duplicate panel ascensions")
+        object.__setattr__(self, "seeds", seeds)
         object.__setattr__(self, "lineups", lineups)
 
     @property
@@ -88,7 +107,8 @@ class Panel:
     def jobs(self, vocab: Vocab, configs: Sequence[tuple[str, int]] | None = None) -> list[EpisodeJob]:
         """Every seed once per configuration, seed-major (configurations interleave over time)."""
         cfgs = [(canonical_lineup(lu), a) for lu, a in configs] if configs is not None else self.configs
-        assert len(set(cfgs)) == len(cfgs), "duplicate canonical panel configurations"
+        if not cfgs or len(set(cfgs)) != len(cfgs) or not set(cfgs) <= set(self.configs):
+            raise ValueError("evaluation configurations must be a nonempty unique subset of the frozen panel")
         ids = {lu: parse_lineup(lu, vocab) for lu, _ in cfgs}
         return [EpisodeJob(ids[lu], lu, a, s, f"{i}") for i, s in enumerate(self.seeds) for lu, a in cfgs]
 
@@ -98,7 +118,7 @@ class Panel:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "Panel":
-        return cls(d["name"], tuple(d["seeds"]), tuple(d["lineups"]), tuple(int(a) for a in d["ascensions"]),
+        return cls(d["name"], tuple(d["seeds"]), tuple(d["lineups"]), tuple(d["ascensions"]),
                    d.get("created", ""), d.get("generator", {}))
 
 
@@ -115,7 +135,7 @@ def make_panel(name: str, n_seeds: int, lineups: Sequence[str], ascensions: Sequ
         if s not in taken:
             taken.add(s)
             seeds.append(s)
-    return Panel(name, tuple(seeds), tuple(lineups), tuple(int(a) for a in ascensions),
+    return Panel(name, tuple(seeds), tuple(lineups), tuple(ascensions),
                  dt.datetime.now().isoformat(timespec="seconds"),
                  {"source": "csprng" if rng_seed is None else "pcg64", "rng_seed": rng_seed})
 
@@ -125,8 +145,9 @@ def save_panel(panel: Panel, directory: Path = PANEL_DIR) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{panel.name}.json"
     if path.exists():
-        if load_panel(path).seeds != panel.seeds:
-            raise FileExistsError(f"panel {panel.name!r} exists with different seeds: panels are frozen")
+        existing = load_panel(path)
+        if (existing.seeds, existing.lineups, existing.ascensions) != (panel.seeds, panel.lineups, panel.ascensions):
+            raise FileExistsError(f"panel {panel.name!r} exists with different seeds/configurations: panels are frozen")
         return path
     path.write_text(json.dumps(panel.to_dict(), indent=1), encoding="utf-8")
     return path
@@ -253,15 +274,137 @@ def summarize_strata(records: Sequence[Mapping[str, Any]]) -> dict[str, dict[str
 
 
 def _pair_key(r: Mapping[str, Any]) -> tuple[str, str, int]:
-    return r["seed"], canonical_lineup(r["lineup"]), int(r["ascension"])
+    if not isinstance(r, Mapping) or not isinstance(r.get("seed"), str) or not isinstance(r.get("lineup"), str):
+        raise ValueError("episode key must contain seed and lineup strings")
+    seed = canonical_seed(r["seed"])
+    seed_to_wire(seed)
+    asc = r.get("ascension")
+    if type(asc) is not int or not 0 <= asc <= MAX_ASCENSION:
+        raise ValueError("invalid episode ascension")
+    try:
+        return seed, canonical_lineup(r["lineup"]), asc
+    except AssertionError as exc:
+        raise ValueError("invalid episode lineup") from exc
+
+
+def _key_digest(keys: Iterable[tuple[str, str, int]]) -> str:
+    """Order-independent fingerprint of the exact expected canonical keys (no raw seeds in metadata)."""
+    payload = json.dumps(sorted(keys), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _index_episodes(records: Sequence[Mapping[str, Any]], *, require_finished: bool = True
+                    ) -> dict[tuple[str, str, int], bool]:
+    index: dict[tuple[str, str, int], bool] = {}
+    for r in records:
+        key = _pair_key(r)
+        if key in index:
+            raise ValueError("duplicate canonical episode key")
+        if require_finished and r.get("result") not in ("win", "loss"):
+            raise ValueError("nonterminal or failed episode; not eligible for statistical claims")
+        index[key] = r["result"] == "win"
+    return index
+
+
+def validate_complete_result(result: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Fail closed for claims: only newly attested, complete, failure-free frozen panel results."""
+    required = {"panel", "policy", "episodes", "expected_episodes", "completed_episodes", "partial",
+                "stop_reason", "expected_key_sha256", "summary"}
+    if not required <= result.keys():
+        raise ValueError("result is missing validation metadata (legacy or incomplete result)")
+    eps = result["episodes"]
+    n = result["expected_episodes"]
+    if (not isinstance(eps, list) or type(n) is not int or n <= 0
+            or type(result["completed_episodes"]) is not int
+            or result["completed_episodes"] != n or len(eps) != n
+            or result["partial"] is not False or result["stop_reason"] != "complete"):
+        raise ValueError("result is incomplete or has inconsistent counts")
+    index = _index_episodes(eps)
+    if _key_digest(index) != result["expected_key_sha256"]:
+        raise ValueError("actual episode keys do not match the frozen expected key digest")
+    if not isinstance(result["policy"], Mapping) or not isinstance(result["summary"], Mapping):
+        raise ValueError("invalid result policy/summary metadata")
+    backend = result["policy"].get("backend")
+    if backend not in ("real", "fake-in-process", "fake-subprocess"):
+        raise ValueError("result has no explicit backend provenance")
+    if backend == "real":
+        if any(type(result["policy"].get(k)) is not int or result["policy"][k] == 0
+               for k in ("vocab_hash", "catalog_hash")):
+            raise ValueError("real result is missing expected frame hashes")
+        if type(result["policy"].get("reset_flags")) is not int:
+            raise ValueError("real result is missing RESET flag provenance")
+    expected_summary = summarize(eps)
+    if result["summary"].keys() != expected_summary.keys():
+        raise ValueError("result summary configurations disagree with episode rows")
+    for group, expected in expected_summary.items():
+        actual = result["summary"][group]
+        if not isinstance(actual, Mapping) or any(actual.get(k) != expected[k]
+                                                   for k in ("n", "wins", "win_rate", "failures")):
+            raise ValueError("result summary disagrees with episode rows")
+    return eps
+
+
+def _comparison_settings(a: Mapping[str, Any], b: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Return mismatched and unattested settings; missing optional legacy metadata is never inferred."""
+    differences: list[str] = []
+    unverified: list[str] = []
+
+    def check(key: str, valid: Callable[[Any], bool], *, legacy: bool = False) -> None:
+        if key not in a and key not in b and legacy:
+            unverified.append(key)
+        elif not valid(a.get(key)) or not valid(b.get(key)) or a[key] != b[key]:
+            differences.append(key)
+
+    check("kind", lambda v: v in ("uniform", "checkpoint"))
+    check("reset_flags", lambda v: type(v) is int and v >= 0)
+    if any(type(p.get("reset_flags")) is int and p["reset_flags"] & int(ResetFlag.HIDDEN) for p in (a, b)):
+        differences.append("hidden_reset")
+    if a.get("kind") == "checkpoint" or b.get("kind") == "checkpoint":
+        check("weights", lambda v: v in ("ema", "online"))
+        check("mode", lambda v: v in ("greedy", "sample"))
+        check("temperature", lambda v: type(v) is int or (type(v) is float and math.isfinite(v)))
+        for p in (a, b):
+            if p.get("kind") == "checkpoint" and type(p.get("temperature")) in (int, float):
+                if (p.get("mode") == "greedy") != (p["temperature"] <= 0):
+                    if "mode/temperature" not in differences:
+                        differences.append("mode/temperature")
+    check("mask_reward_relic_before_card", lambda v: type(v) is bool, legacy=True)
+    check("max_episode_decisions", lambda v: type(v) is int and v >= 0, legacy=True)
+    return differences, unverified
+
+
+def compare_results(a: Mapping[str, Any], b: Mapping[str, Any], *, diagnostic: bool = False) -> dict[str, Any]:
+    """Compare complete, matched panels. Mismatched policy/RESET settings require explicit diagnostic mode.
+
+    Diagnostic mode does not waive panel identity, backend, frame hash, completeness or failure checks.
+    Old audit results with both optional settings absent remain comparable, but are explicitly unattested.
+    Fake-backend comparisons are diagnostic regardless of the supplied option.
+    """
+    ea, eb = validate_complete_result(a), validate_complete_result(b)
+    if a["panel"] != b["panel"] or a["expected_key_sha256"] != b["expected_key_sha256"]:
+        raise ValueError("results belong to different frozen panel keys")
+    pa, pb = a["policy"], b["policy"]
+    if pa["backend"] != pb["backend"]:
+        raise ValueError("cannot compare unlike evaluation backends")
+    if pa["backend"] == "real" and any(pa[k] != pb[k] for k in ("vocab_hash", "catalog_hash")):
+        raise ValueError("real result frame hashes differ")
+    differences, unverified = _comparison_settings(pa, pb)
+    if differences and not diagnostic:
+        raise ValueError("evaluation settings differ or are invalid: " + ", ".join(differences)
+                         + "; use --diagnostic only for deliberate comparisons, not promotion")
+    return {"backend": pa["backend"], "diagnostic": diagnostic or pa["backend"] != "real",
+            "settings_verified": not differences and not unverified,
+            "settings_differences": differences, "unverified_settings": unverified,
+            **paired_compare(ea, eb)}
 
 
 def paired_compare(a: Sequence[Mapping[str, Any]], b: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """McNemar on episodes matched by (seed, lineup, ascension); per configuration and pooled.
     ``a_only`` = pairs A won and B did not, ``b_only`` the reverse; ``diff`` = A rate - B rate."""
-    ia = {_pair_key(r): r["result"] == "win" for r in a}
-    ib = {_pair_key(r): r["result"] == "win" for r in b}
-    common = sorted(set(ia) & set(ib))
+    ia, ib = _index_episodes(a), _index_episodes(b)
+    if not ia or ia.keys() != ib.keys():
+        raise ValueError("paired comparison requires identical, nonempty canonical episode key sets")
+    common = sorted(ia)
     groups: dict[str, list[tuple[str, str, int]]] = {"all": common}
     for k in common:
         groups.setdefault(lineup_key(k[1], k[2]), []).append(k)
@@ -306,9 +449,14 @@ def load_policy_net(checkpoint: str | Path, *, device: str = "cuda", weights: Li
     if vocab.hash != extra["vocab_hash"]:
         raise ValueError("vocab differs from the one the checkpoint was trained with")
     catalog = load_catalog(catalog_src, vocab)
-    if catalog_path is not None:
-        assert (0 if catalog is None else catalog.hash) == extra["catalog_hash"], \
-            "catalog override differs from the checkpoint catalog"
+    actual_catalog_hash = 0 if catalog is None else catalog.hash
+    # Early synthetic/no-catalog test checkpoints may have no hash field; no real catalog
+    # may use that exception, and an explicitly recorded hash must always match, even with no override.
+    legacy_no_catalog = ("catalog_hash" not in extra and catalog_path is None
+                         and extra.get("catalog") == "none" and catalog is None)
+    if not legacy_no_catalog and (type(extra.get("catalog_hash")) is not int
+                                  or actual_catalog_hash != extra["catalog_hash"]):
+        raise ValueError("loaded catalog differs from the checkpoint catalog")
     tok = Tokenizer(vocab, build(TokenizerConfig, extra["tokenizer"]))
     model_config = build(ModelConfig, extra["model_config"])
     if (model_config.tactical_mech or model_config.class_deck_mech) and catalog is not None:
@@ -334,6 +482,7 @@ class EvalResult:
     stop_reason: str
     strata: dict[str, dict[str, Any]] = field(default_factory=dict)  # summarize_strata (act-1 variant)
     decisions: int = 0
+    expected_key_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -350,6 +499,55 @@ class _NoticeJobs(JobList):
         job = super().next_job(env_id)
         self.on_job(env_id, job)
         return job
+
+
+def _result_paths(out_dir: Path, panel: str, tag: str) -> tuple[Path, Path]:
+    # Panel and tag are file names, not caller-supplied relative/absolute paths.
+    for value in (panel, tag):
+        if not value or value in (".", "..") or Path(value).name != value:
+            raise ValueError("evaluation panel and tag must be single filename components")
+    out = out_dir / panel
+    return out / f"{tag}.json", out / f"{tag}.episodes.jsonl"
+
+
+def _result_exists(path: Path) -> bool:
+    # Treat dangling symlinks as occupied, too.
+    return os.path.lexists(path)
+
+
+class ResultTagUsed(FileExistsError):
+    """A prior or concurrent evaluator already owns this tag."""
+
+
+def _reserve_result(out_dir: Path, panel: str, tag: str) -> tuple[Path, Path]:
+    """Reserve a round via exclusive episode log creation; never reuse any existing result."""
+    path, episodes_path = _result_paths(out_dir, panel, tag)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _result_exists(path):
+        raise ResultTagUsed(f"evaluation result tag already used: {path}")
+    try:
+        with episodes_path.open("x", encoding="utf-8"):
+            pass
+    except FileExistsError as exc:
+        raise ResultTagUsed(f"evaluation result tag already used: {episodes_path}") from exc
+    return path, episodes_path
+
+
+def _publish_summary(path: Path, summary: Mapping[str, Any]) -> None:
+    """Atomically publish fully written JSON, failing rather than replacing if the name exists."""
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(summary, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        # Same-directory hard link is atomic and refuses existing destinations, unlike os.replace.
+        os.link(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence[Host], *, tag: str,
@@ -374,9 +572,23 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
     """
     assert max_episode_decisions >= 0
     assert round_budget_s > 0
-    out = out_dir / panel.name
-    out.mkdir(parents=True, exist_ok=True)
-    ep_log = JsonlWriter(out / f"{tag}.episodes.jsonl")
+    if policy_info.get("backend") == "real":
+        hashes = (policy_info.get("vocab_hash"), policy_info.get("catalog_hash"))
+        if (not hosts or any(type(h) is not int or h == 0 for h in hashes)
+                or any(h.expected_hashes != hashes for h in hosts)):
+            raise ValueError("real evaluation requires matching expected frame hashes on every host")
+    jobs = panel.jobs(tokenizer.vocab, configs)
+    expected_keys = {(j.seed, j.lineup, j.ascension) for j in jobs}
+    flags = (
+        reset_flags_for(tokenizer.config.forecast, calc=tokenizer.config.calc,
+                        map_in_combat=tokenizer.config.route_summary,
+                        known_draw_positions=tokenizer.config.known_draw_positions,
+                        structured_obs=tokenizer.config.structured_obs,
+                        public_inputs_v2=tokenizer.config.public_inputs_v2)
+        if reset_flags is None else int(reset_flags)
+    )
+    path, episodes_path = _reserve_result(out_dir, panel.name, tag)
+    ep_log = JsonlWriter(episodes_path)
     episodes: list[dict[str, Any]] = []
 
     def on_episode(rec: EpisodeRecord) -> None:
@@ -389,7 +601,6 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
             episodes.append(d)
         ep_log.write(d)
 
-    jobs = panel.jobs(tokenizer.vocab, configs)
     started = dt.datetime.now().isoformat(timespec="seconds")
     t0 = time.monotonic()
     stop_reason = "complete"
@@ -404,32 +615,29 @@ def evaluate(panel: Panel, policy: Policy, tokenizer: Tokenizer, hosts: Sequence
             return True
         return False
 
-    flags = (
-        reset_flags_for(tokenizer.config.forecast, calc=tokenizer.config.calc,
-                        map_in_combat=tokenizer.config.route_summary,
-                        known_draw_positions=tokenizer.config.known_draw_positions,
-                        structured_obs=tokenizer.config.structured_obs,
-                        public_inputs_v2=tokenizer.config.public_inputs_v2)
-        if reset_flags is None else int(reset_flags)
-    )
-    actor = Actor(hosts, policy, tokenizer, JobList(jobs) if on_job is None else _NoticeJobs(jobs, on_job),
-                  ActorConfig(mode="eval", max_batch=max_batch, max_episode_decisions=max_episode_decisions,
-                              reset_flags=flags),
-                  on_episode=on_episode, on_decision=on_decision, override=override)
     try:
+        actor = Actor(hosts, policy, tokenizer, JobList(jobs) if on_job is None else _NoticeJobs(jobs, on_job),
+                      ActorConfig(mode="eval", max_batch=max_batch, max_episode_decisions=max_episode_decisions,
+                                  reset_flags=flags),
+                      on_episode=on_episode, on_decision=on_decision, override=override)
         counters = actor.run(round_stopped)
     finally:
         ep_log.close()
-    partial = len(episodes) < len(jobs)
-    assert len(episodes) <= len(jobs)
-    assert not partial or stop_reason != "complete", f"evaluation incomplete: {len(episodes)} of {len(jobs)}"
+    actual_keys = _index_episodes(episodes, require_finished=False).keys()
+    if not actual_keys <= expected_keys:
+        raise ValueError("evaluation returned episode keys outside the requested panel")
+    partial = actual_keys != expected_keys
+    if partial and stop_reason == "complete":
+        raise ValueError(f"evaluation incomplete: {len(episodes)} of {len(jobs)}")
     if not partial:
         stop_reason = "complete"
-    res = EvalResult(panel.name, tag, dict(policy_info), episodes, summarize(episodes), started,
+    info = {**policy_info, "reset_flags": flags,
+            "mask_reward_relic_before_card": tokenizer.config.mask_reward_relic_before_card,
+            "max_episode_decisions": max_episode_decisions}
+    res = EvalResult(panel.name, tag, info, episodes, summarize(episodes), started,
                      time.monotonic() - t0, hosts_info, len(jobs), len(episodes), partial, stop_reason,
-                     summarize_strata(episodes), counters.decisions)
-    path = out / f"{tag}.json"
-    path.write_text(json.dumps(res.to_dict(), indent=1), encoding="utf-8")
+                     summarize_strata(episodes), counters.decisions, _key_digest(expected_keys))
+    _publish_summary(path, res.to_dict())
     return res, path
 
 
@@ -487,23 +695,37 @@ def eval_main(cfg_d: dict[str, Any], msg_q: Any, stop: Any, train_decisions: Any
         net, tok, version, extra = load_policy_net(ckpt, device=ev.device, weights=ev.weights)
         if version == last_version:
             continue
+        tag = f"{cfg.run_name}-v{version}-{ev.weights}-{mode}"
+        out_dir = Path(ev.results_dir) if ev.results_dir else RESULT_DIR
+        if any(_result_exists(path) for path in _result_paths(out_dir, panel.name, tag)):
+            # A restart may encounter an already evaluated version (including an interrupted round).
+            # Preserve both files; wait for a different checkpoint instead of overwriting or crashing.
+            last_version, t_last = version, time.monotonic()
+            continue
         policy = TorchPolicy(net, tok, mode=mode, temperature=ev.temperature if ev.temperature > 0 else 1.0,
                              version=version, use_graphs=ev.device != "cpu")
         hosts = make_hosts(cfg.hosts, ev.envs, seed=(cfg.seed * 100 + 99) * 100 + cfg.run_start,
                            log_dir=cfg.run_dir / "host-logs", name="eval",
                            expected_hashes=(vocab.hash, catalog.hash if catalog is not None else 0)
-                           if cfg.hosts.real else None)
-        tag = f"{cfg.run_name}-v{version}-{ev.weights}-{mode}"
+                           if cfg.hosts.real or cfg.hosts.command else None)
         t_round = time.monotonic()
         try:
+            ckpt_rf = extra.get("actor_reset_flags")
             res, path = evaluate(panel, policy, tok, hosts, tag=tag, stop=stop.is_set,
+                                 reset_flags=int(ckpt_rf) & ~int(ResetFlag.HIDDEN) if ckpt_rf is not None else None,
                                  max_episode_decisions=ev.max_episode_decisions,
                                  round_budget_s=ev.round_budget_s,
-                                 out_dir=Path(ev.results_dir) if ev.results_dir else RESULT_DIR,
+                                 out_dir=out_dir,
                                  policy_info={"kind": "checkpoint", "checkpoint": str(ckpt), "version": version,
                                               "weights": ev.weights, "mode": mode, "temperature": ev.temperature,
-                                              "run": cfg.run_name, "periodic": True},
+                                              "run": cfg.run_name, "periodic": True,
+                                              "backend": "real" if cfg.hosts.real or cfg.hosts.command else "fake-subprocess",
+                                              "vocab_hash": vocab.hash, "catalog_hash": catalog.hash if catalog is not None else 0},
                                  hosts_info=f"{ev.envs} evaluator hosts of the training run")
+        except ResultTagUsed:
+            # Another evaluator won the race after the precheck; do not retry or clobber it.
+            last_version, t_last = version, time.monotonic()
+            continue
         finally:
             policy.close()
             for h in hosts:
@@ -555,8 +777,11 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("--weights", choices=("ema", "online"), default="ema")
     ev.add_argument("--temperature", type=float, default=0.0, help="0 = greedy")
     ev.add_argument("--envs", type=int, default=16)
-    ev.add_argument("--host-cmd", nargs="+", default=None, help="SpireHost command line")
-    ev.add_argument("--fake-proc", action="store_true", help="fake hosts as subprocesses (default: in-process)")
+    backend = ev.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--real", action="store_true", help="real SpireHost from configured launch spec")
+    backend.add_argument("--host-cmd", nargs="+", default=None, help="explicit real SpireHost command line")
+    backend.add_argument("--fake", action="store_true", help="fake hosts in-process (diagnostics only)")
+    backend.add_argument("--fake-proc", action="store_true", help="fake hosts as subprocesses (diagnostics only)")
     ev.add_argument("--fake-learnable", action="store_true")
     ev.add_argument("--fake-mean-decisions", type=float, default=300.0)
     ev.add_argument("--tag", default=None)
@@ -569,7 +794,9 @@ def main(argv: list[str] | None = None) -> int:
     cp = sub.add_parser("compare", help="paired McNemar comparison of two results on one panel")
     cp.add_argument("a")
     cp.add_argument("b")
-    sp = sub.add_parser("sprt", help="sequential test of a result's episodes (in play order)")
+    cp.add_argument("--diagnostic", action="store_true",
+                    help="allow deliberate setting differences; mark result as diagnostic, not promotion evidence")
+    sp = sub.add_parser("sprt", help="retrospective sequential diagnostic (canonical key order)")
     sp.add_argument("result")
     sp.add_argument("--p0", type=float, required=True)
     sp.add_argument("--p1", type=float, required=True)
@@ -583,21 +810,42 @@ def main(argv: list[str] | None = None) -> int:
         print(save_panel(panel))
         return 0
     if a.cmd == "compare":
-        print(json.dumps(paired_compare(load_episodes(a.a), load_episodes(a.b)), indent=1))
+        try:
+            print(json.dumps(compare_results(load_result(a.a), load_result(a.b), diagnostic=a.diagnostic), indent=1))
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            cp.error(str(exc))
         return 0
     if a.cmd == "sprt":
-        eps = load_episodes(a.result)
+        try:
+            eps = validate_complete_result(load_result(a.result))
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            sp.error(str(exc))
         if a.config:
             eps = [e for e in eps if lineup_key(e["lineup"], e["ascension"]) == a.config]
+        if len({lineup_key(e["lineup"], e["ascension"]) for e in eps}) != 1:
+            sp.error("SPRT requires one nonempty configuration; choose --config")
+        # Independent of concurrent host completion order. This retrospective diagnostic
+        # does not establish a prospectively registered sequential stopping rule.
+        eps = sorted(eps, key=_pair_key)
         t = SPRT(a.p0, a.p1, a.alpha, a.beta)
         t.run(e["result"] == "win" for e in eps)
-        print(json.dumps(t.as_dict(), indent=1))
+        print(json.dumps({**t.as_dict(), "retrospective": True}, indent=1))
         return 0
 
+    real = bool(a.real or a.host_cmd)
+    if real and a.fake_learnable:
+        ev.error("--fake-learnable is only valid with explicit fake mode")
     panel = load_panel(a.panel)
     eval_reset_flags: int | None = None
     if a.uniform:
-        vocab = Vocab(make_synthetic_vocab())
+        if real:
+            spec = real_host_spec()
+            vocab = Vocab.load(spec.vocab)
+            catalog = Catalog.load(spec.catalog, vocab)
+            expected_hashes = (vocab.hash, catalog.hash)
+        else:
+            vocab = Vocab(make_synthetic_vocab())
+            expected_hashes = None
         tok = Tokenizer(vocab)
         policy: Policy = UniformPolicy(0)
         info: dict[str, Any] = {"kind": "uniform"}
@@ -606,6 +854,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.checkpoint is None:
             ap.error("--checkpoint or --uniform is required")
         net, tok, version, extra = load_policy_net(a.checkpoint, device=a.device, weights=a.weights)
+        expected_hashes = (int(extra["vocab_hash"]), int(extra["catalog_hash"])) if real else None
         if a.mask_reward_relic_before_card is not None:
             tok.config = replace(tok.config, mask_reward_relic_before_card=(a.mask_reward_relic_before_card == "on"))
         ckpt_rf = extra.get("actor_reset_flags")
@@ -621,16 +870,21 @@ def main(argv: list[str] | None = None) -> int:
         if tok.config.mask_reward_relic_before_card or a.mask_reward_relic_before_card is not None:
             info["mask_reward_relic_before_card"] = tok.config.mask_reward_relic_before_card
         tag = a.tag or f"{extra.get('run')}-v{version}-{a.weights}-{mode}"
-    fake = FakeHostConfig(learnable=a.fake_learnable, mean_decisions=a.fake_mean_decisions, hashes=False)
-    if a.host_cmd:
-        hosts = make_hosts(HostSection(command=tuple(a.host_cmd)), a.envs, seed=0,
-                           log_dir=REPO / "runs" / "host-logs" / "eval", name="eval")
-        hinfo = " ".join(a.host_cmd)
+    fake = FakeHostConfig(learnable=a.fake_learnable, mean_decisions=a.fake_mean_decisions, hashes=False, abort_prob=0.0)
+    if real:
+        if expected_hashes is None or not all(expected_hashes):
+            ev.error("real hosts require nonzero checkpoint vocab/catalog hashes")
+        info.update(backend="real", vocab_hash=expected_hashes[0], catalog_hash=expected_hashes[1])
+        hosts = make_hosts(HostSection(real=a.real, command=tuple(a.host_cmd or ())), a.envs, seed=0,
+                           log_dir=REPO / "runs" / "host-logs" / "eval", name="eval", expected_hashes=expected_hashes)
+        hinfo = " ".join(a.host_cmd) if a.host_cmd else "real SpireHost launch spec"
     elif a.fake_proc:
+        info["backend"] = "fake-subprocess"
         hosts = make_hosts(HostSection(fake=fake), a.envs, seed=0, log_dir=REPO / "runs" / "host-logs" / "eval",
                            name="eval")
         hinfo = "fake_spirehost (subprocess)"
     else:
+        info["backend"] = "fake-in-process"
         hosts = _fake_hosts(a.envs, fake, 0)
         hinfo = "FakeHost (in-process)"
     try:
@@ -644,6 +898,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{res.completed_episodes}/{res.expected_episodes} episodes; "
           f"{'partial' if res.partial else 'complete'} ({res.stop_reason})")
     print(json.dumps(res.summary, indent=1))
+    if res.partial or res.summary["all"]["failures"]:
+        print("evaluation is not eligible for statistical claims (partial or failures)", file=sys.stderr)
+        return 2
     return 0
 
 

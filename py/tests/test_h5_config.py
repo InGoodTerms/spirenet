@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -40,12 +41,20 @@ def test_migration_cli_requires_resume_and_architecture(tmp_path: Path, monkeypa
 
 
 def test_migration_flags_are_not_persisted_for_ordinary_resume(tmp_path: Path) -> None:
-    cfg = train.TrainConfig(run_root=str(tmp_path), run_name="migration",
-                            model=train.ModelSection(seat_symmetry=True),
-                            migrate_seat_symmetry=True, reset_seat_symmetry_optimizer=True)
+    from spire.learner import Learner
+    from spire.tokenize import Tokenizer
+    from test_train import small_config
+    source = small_config(tmp_path, "migration")
+    vocab, catalog = train.load_vocab(source)
+    tok = Tokenizer(vocab, source.tokenizer)
+    Learner(train.build_net(source, tok, catalog), tok, source.ppo, device="cpu").save(
+        source.run_dir / "ckpt" / "latest.pt", extra=train.checkpoint_extra(source, vocab, catalog))
+    cfg = replace(source, model=replace(source.model, seat_symmetry=True),
+                  migrate_seat_symmetry=True, reset_seat_symmetry_optimizer=True)
     supervisor = train.Supervisor(cfg, resume=True)
     for writer in (supervisor.metrics, supervisor.agg.episodes, supervisor.agg.errors):
         writer.close()
+    supervisor._release_run_lock()
     saved = train.load_config(cfg.run_dir / "config.json")
     assert not saved.migrate_seat_symmetry and not saved.reset_seat_symmetry_optimizer
     assert saved.model.config().seat_symmetry

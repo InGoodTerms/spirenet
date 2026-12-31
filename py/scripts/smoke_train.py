@@ -81,7 +81,8 @@ def main() -> int:
 
     # ---- panel evaluation: EMA / online weights (greedy) and the uniform baseline, paired
     vocab = Vocab(make_synthetic_vocab())
-    fake = build(FakeHostConfig, FAKE)
+    # Training still injects failures; statistical smoke evaluations require terminal outcomes.
+    fake = build(FakeHostConfig, {**FAKE, "abort_prob": 0.0})
     results = {}
     for kind in ("ema", "online", "uniform"):
         hosts = make_hosts(HostSection(fake=fake, transport=a.transport), a.envs, seed=99, log_dir=run / "host-logs",
@@ -98,7 +99,7 @@ def main() -> int:
                 info = {"kind": "checkpoint", "checkpoint": str(ckpt), "version": version, "weights": kind,
                         "mode": "greedy", "run": a.name}
                 tag = f"{a.name}-v{version}-{kind}-greedy"
-            res, path = evaluate(panel, policy, tok, hosts, tag=tag, policy_info=info,
+            res, path = evaluate(panel, policy, tok, hosts, tag=tag, policy_info={**info, "backend": "fake-subprocess"},
                                  hosts_info="fake_spirehost --learnable (subprocess)")
         finally:
             for h in hosts:

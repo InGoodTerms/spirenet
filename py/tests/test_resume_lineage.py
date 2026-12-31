@@ -15,7 +15,7 @@ from spire.rewards import RoomIds
 from spire.rollout import RolloutConfig, RolloutStore, Segment, build_batch
 from spire.synth import FakeHost, FakeHostConfig
 from spire.tokenize import Tokenizer
-from spire.train import Supervisor, build_net
+from spire.train import Supervisor, build_net, checkpoint_extra
 from spire.vocab import Vocab
 
 from test_learner import FAST, Harness, params
@@ -25,10 +25,11 @@ from test_train import small_config
 def _close(supervisor: Supervisor) -> None:
     for writer in (supervisor.metrics, supervisor.agg.episodes, supervisor.agg.errors):
         writer.close()
+    supervisor._release_run_lock()
 
 
 @pytest.mark.parametrize("resume", [False, True])
-def test_every_supervisor_start_removes_acting_publications(tmp_path: Path, resume: bool) -> None:
+def test_invalid_supervisor_start_preserves_acting_publications(tmp_path: Path, resume: bool) -> None:
     cfg = small_config(tmp_path, "startup")
     weights = cfg.run_dir / "weights"
     publisher = FileWeightPublisher(weights)
@@ -37,13 +38,11 @@ def test_every_supervisor_start_removes_acting_publications(tmp_path: Path, resu
     unrelated = weights / "keep.txt"
     unrelated.write_text("not an acting publication", encoding="utf-8")
 
-    supervisor = Supervisor(cfg, resume=resume)
-    try:
-        assert not (weights / "LATEST").exists()
-        assert list(weights.glob("acting-*.pt")) == []
-        assert unrelated.read_text(encoding="utf-8") == "not an acting publication"
-    finally:
-        _close(supervisor)
+    with pytest.raises(FileNotFoundError if resume else FileExistsError):
+        Supervisor(cfg, resume=resume)
+    assert (weights / "LATEST").exists()
+    assert len(list(weights.glob("acting-*.pt"))) == 2
+    assert unrelated.read_text(encoding="utf-8") == "not an acting publication"
 
 
 def test_resume_older_checkpoint_never_adopts_abandoned_branch(vocab: Vocab, tmp_path: Path) -> None:
@@ -53,7 +52,7 @@ def test_resume_older_checkpoint_never_adopts_abandoned_branch(vocab: Vocab, tmp
     old = Learner(build_net(cfg, tok, None), tok, cfg.ppo, device="cpu", publisher=publisher)
     old.version = old.updates = 3
     checkpoint = cfg.run_dir / "ckpt" / "latest.pt"
-    old.save(checkpoint)
+    old.save(checkpoint, extra=checkpoint_extra(cfg, vocab, None))
     old.publish()
     with torch.no_grad():
         next(old.model.parameters()).add_(1.0)

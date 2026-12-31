@@ -162,8 +162,10 @@ def test_cuda_evaluator_loads_ema_and_completes_capped_panel(vocab: Vocab, tmp_p
     assert not res.partial and res.stop_reason == "complete"
 
 
+@pytest.mark.parametrize("existing", [False, True])
 def test_periodic_eval_routes_cuda_limits_and_reports_partial_rounds(vocab: Vocab, tmp_path: Path,
-                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+                                                                   monkeypatch: pytest.MonkeyPatch,
+                                                                   existing: bool) -> None:
     clock = DecisionClock()
     monkeypatch.setattr(evalpanel, "time", clock)
     monkeypatch.setattr(sysutil, "apply_placement", lambda *args: {})
@@ -171,6 +173,9 @@ def test_periodic_eval_routes_cuda_limits_and_reports_partial_rounds(vocab: Voca
     panel = make_panel("periodic", 4, ["IRONCLAD"], [0], rng_seed=4)
     monkeypatch.setattr(evalpanel, "ensure_eval_panel", lambda cfg: panel)
     tok = Tokenizer(vocab)
+    expected_flags = evalpanel.reset_flags_for(tok.config.forecast, calc=tok.config.calc,
+        map_in_combat=tok.config.route_summary, known_draw_positions=tok.config.known_draw_positions,
+        structured_obs=tok.config.structured_obs, public_inputs_v2=tok.config.public_inputs_v2)
     hosts: list[TimedHost] = []
     policies: list[ClosingPolicy] = []
     placements: list[dict[str, Any]] = []
@@ -184,7 +189,7 @@ def test_periodic_eval_routes_cuda_limits_and_reports_partial_rounds(vocab: Voca
 
     def load(*args: Any, **kwargs: Any) -> tuple[Any, Tokenizer, int, dict[str, Any]]:
         placements.append(kwargs)
-        return object(), tok, len(placements), {}
+        return object(), tok, len(placements), {"actor_reset_flags": int(evalpanel.ResetFlag.HIDDEN) | expected_flags}
 
     def policy(*args: Any, **kwargs: Any) -> ClosingPolicy:
         policy_args.append(kwargs)
@@ -205,13 +210,21 @@ def test_periodic_eval_routes_cuda_limits_and_reports_partial_rounds(vocab: Voca
     run = tmp_path / "run"
     (run / "ckpt").mkdir(parents=True)
     (run / "ckpt" / "latest.pt").touch()
+    old_log = tmp_path / "results" / panel.name / "run-v1-ema-greedy.episodes.jsonl"
+    if existing:  # An interrupted eval for this version survived trainer restart.
+        old_log.parent.mkdir(parents=True)
+        old_log.write_bytes(b"old interrupted round")
     evalpanel.eval_main({"run_name": "run", "run_root": str(tmp_path), "catalog": "none",
                         "eval": {"enabled": True, "device": "cuda", "priority": "normal",
                                  "envs": 1, "first_after_s": 0.0, "interval_s": 0.0,
                                  "max_episode_decisions": 2, "round_budget_s": 5.0,
                                  "results_dir": str(tmp_path / "results")}},
                        SimpleNamespace(put=messages.append), stop, SimpleNamespace(value=10000))
-    assert placements == [{"device": "cuda", "weights": "ema"}] * 2
+    assert placements == [{"device": "cuda", "weights": "ema"}] * (3 if existing else 2)
+    if existing:
+        assert old_log.read_bytes() == b"old interrupted round"
+        assert not old_log.with_name("run-v1-ema-greedy.json").exists()
+    assert [r[2]["version"] for r in messages] == ([2, 3] if existing else [1, 2])
     assert len(hosts) == len(policies) == 2
     assert all(h._closed for h in hosts) and all(p.closed for p in policies)
     assert all(h.reset_caps == [2, 2, 2] for h in hosts)
@@ -219,6 +232,9 @@ def test_periodic_eval_routes_cuda_limits_and_reports_partial_rounds(vocab: Voca
     assert all(p["use_graphs"] for p in policy_args)
     for kind, slot, record in messages:
         assert kind == "eval" and slot == 0
+        result = evalpanel.load_result(record["path"])
+        assert result["policy"]["backend"] == "fake-subprocess"
+        assert result["policy"]["reset_flags"] == expected_flags
         assert record["partial"] and record["stop_reason"] == "round_budget"
         assert record["completed_episodes"] == record["episodes"] == record["summary"]["all"]["n"] == 2
         assert record["expected_episodes"] == 4 and record["decisions"] == 5

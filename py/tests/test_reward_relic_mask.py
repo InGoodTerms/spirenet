@@ -852,6 +852,7 @@ def test_checkpoint_load_and_habit_eval_cli_override_matrix(
             "--envs", "1",
             "--device", "cpu",
             "--tag", f"ep-{cli_val}",
+            "--fake",
             "--mask-reward-relic-before-card", cli_val,
         ])
         assert rc == 0
