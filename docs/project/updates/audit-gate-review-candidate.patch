@@ -1,0 +1,1735 @@
+--- a/py/spire/train.py
++++ b/py/spire/train.py
+@@ -32,6 +32,8 @@
+ import argparse
+ import dataclasses
+ import json
++import math
++import stat
+ import multiprocessing as mp
+ import os
+ import queue
+@@ -1044,6 +1046,212 @@
+     return out
+ 
+ 
++# Reserve the destination before its first mutation. Never unlink the lock file:
++# another process may already hold its inode. Windows and POSIX locks are released
++# by the OS when the owning process dies.
++_RUN_LOCK = ".spire-run.lock"
++
++
++def resume_load_kwargs(cfg: TrainConfig) -> dict[str, Any]:
++    return {
++        "allow_config_change": cfg.learner.allow_ppo_config_change,
++        **{f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)
++           if f.name.startswith("migrate_") or f.name in ("rules_free", "reset_seat_symmetry_optimizer")},
++    }
++
++
++def validate_run_paths(cfg: TrainConfig, resume: bool) -> Path | None:
++    """Read-only destination/source check. A branch from an external source must be new."""
++    run_dir = cfg.run_dir
++    if run_dir.is_symlink() or (run_dir.exists() and not run_dir.is_dir()):
++        raise ValueError(f"{run_dir}: run destination must be a directory, not a link")
++    # The mutable directories must not alias another lineage.
++    if run_dir.exists():
++        for artifact in run_dir.iterdir():
++            if artifact.is_symlink():
++                raise ValueError(f"{artifact}: refusing linked run artifacts")
++    opts = resume_load_kwargs(cfg)
++    if not resume and (cfg.resume_from or any(v for k, v in opts.items() if k != "allow_config_change")):
++        raise ValueError("resume_from and checkpoint migrations require --resume")
++    src = Path(cfg.resume_from) if cfg.resume_from else run_dir / "ckpt" / "latest.pt"
++    if resume and (src.is_symlink() or not src.is_file()):
++        raise FileNotFoundError(f"{src}: --resume requires an existing regular checkpoint")
++    continuing = resume and src.resolve().parent == (run_dir / "ckpt").resolve()
++    if not continuing and run_dir.exists() and any(
++        p.name != _RUN_LOCK for p in run_dir.iterdir()
++    ):
++        raise FileExistsError(f"{run_dir}: fresh or branched output must be empty")
++    return src if resume else None
++
++
++def acquire_run_lock(run_dir: Path) -> Any:
++    lock_path = run_dir / _RUN_LOCK
++    if lock_path.is_symlink():
++        raise ValueError(f"{lock_path}: refusing linked lock file")
++    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
++    lock = os.fdopen(fd, "r+b")
++    try:
++        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
++            raise ValueError(f"{lock_path}: lock file must be regular")
++        if os.name == "nt":
++            import msvcrt
++            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
++        else:
++            import fcntl
++            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
++    except OSError as exc:
++        lock.close()
++        raise RuntimeError(f"{run_dir}: another supervisor holds the run lock, or locking failed") from exc
++    except BaseException:
++        lock.close()
++        raise
++    return lock
++
++
++def checkpoint_identity(src: Path) -> tuple[int, int, int, int, int]:
++    st = src.stat()
++    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
++
++
++def preflight_resume(cfg: TrainConfig, src: Path) -> None:
++    """Read-only CPU restore of the actual checkpoint, without a publisher or CUDA context.
++
++    Ordinary resumes require matching metadata. Explicit migrations keep the existing
++    Learner.load migration rules, since their model/tokenizer metadata intentionally changes.
++    """
++    vocab, catalog = load_vocab(cfg)
++    opts = resume_load_kwargs(cfg)
++    migration = any(v for k, v in opts.items() if k not in ("allow_config_change", "reset_seat_symmetry_optimizer"))
++    want = checkpoint_extra(cfg, vocab, catalog)
++    ck = torch.load(src, map_location="cpu", weights_only=True)
++    if not isinstance(ck, dict) or type(ck.get("format")) is not int or ck["format"] != 1:
++        raise ValueError(f"{src}: not a format-1 learner checkpoint")
++    for key in ("config", "model", "ema", "optimizer", "counters", "ret_moments", "rng", "extra"):
++        if not isinstance(ck.get(key), Mapping):
++            raise ValueError(f"{src}: missing or invalid checkpoint {key}")
++    for key in ("version", "updates", "samples_seen", "ema_steps"):
++        if migration and key == "ema_steps" and key not in ck["counters"]:
++            continue  # Learner.load explicitly supports old pre-EMA-warmup checkpoints.
++        value = ck["counters"].get(key)
++        if type(value) is not int or value < 0:
++            raise ValueError(f"{src}: invalid checkpoint counter {key}")
++    opt = ck["optimizer"]
++    groups = opt.get("param_groups")
++    if not isinstance(groups, list) or not groups or not isinstance(opt.get("state"), Mapping):
++        raise ValueError(f"{src}: invalid optimizer groups/state")
++    ids = []
++    for group in groups:
++        if not isinstance(group, Mapping) or not isinstance(group.get("params"), list):
++            raise ValueError(f"{src}: invalid optimizer parameter group")
++        ids.extend(group["params"])
++    if (any(type(i) is not int for i in ids) or len(ids) != len(set(ids))
++            or set(opt["state"]) - set(ids) or any(not isinstance(st, Mapping) for st in opt["state"].values())):
++        raise ValueError(f"{src}: invalid optimizer parameter IDs/state")
++    del opt, groups
++    moments = ck["ret_moments"]
++    if (type(moments.get("n")) is not int or moments["n"] < 0
++            or not math.isfinite(moments["mean"]) or not math.isfinite(moments["m2"]) or moments["m2"] < 0):
++        raise ValueError(f"{src}: invalid return moments")
++    if "cuda" in ck["rng"] and (
++        not isinstance(ck["rng"]["cuda"], (list, tuple)) or not all(
++            isinstance(v, torch.Tensor) and v.dtype == torch.uint8 and v.ndim == 1 and v.numel() > 0
++            for v in ck["rng"]["cuda"]
++        )
++    ):
++        raise ValueError(f"{src}: invalid CUDA RNG metadata")
++    saved = ck["extra"]
++    for key in ("vocab_hash", "catalog_hash"):
++        if type(saved.get(key)) is not int or saved[key] != want[key]:
++            raise ValueError(f"{src}: checkpoint {key} does not match run resources")
++    # Parsing both also rejects malformed/unknown metadata fields before mutations.
++    saved_model = build(ModelConfig, saved["model_config"])
++    saved_tok = build(TokenizerConfig, saved["tokenizer"])
++    if saved_model is None or saved_tok is None:
++        raise ValueError(f"{src}: missing model/tokenizer checkpoint metadata")
++    # Permit only the metadata deltas described by a selected migration; the actual
++    # tensor/optimizer transform is still handled by Learner.load. An offline
++    # migration that has already rewritten its metadata can match exactly.
++    model_keys = set()
++    tok_keys = set()
++    reset_mask = 0
++    for flag, models, tokenizers, bits in (
++        ("migrate_public_history", (), ("public_history",), 0),
++        ("migrate_seat_symmetry", ("seat_symmetry",), (), 0),
++        ("migrate_coop_features", (), ("coop_features", "mend_target"), 0),
++        ("migrate_forecast", (), ("forecast",), ResetFlag.FORECAST),
++        ("migrate_calc", (), ("calc",), ResetFlag.CALC | ResetFlag.TARGET_PREVIEWS),
++        ("migrate_inputs2", (), INPUTS2_KEYS, ResetFlag.MAP_IN_COMBAT),
++        ("migrate_rules", (), ("rules_mode",), 0),
++        ("rules_free", (), ("rules_mode",), 0),
++        ("migrate_critic", ("critic",), (), 0),
++        ("migrate_plan", ("plan_slots",), (), 0),
++        ("migrate_structured_obs", ("structured_obs",), ("structured_obs",), ResetFlag.STRUCTURED_REFS),
++        ("migrate_public_inputs_v2", ("public_inputs_v2",), ("public_inputs_v2",), ResetFlag.PUBLIC_INPUTS_V2),
++        ("migrate_random_ban_input", ("random_ban_input",), (), 0),
++        ("migrate_fool_mech", ("fool_mech",), (), 0),
++        ("migrate_crystal_mech", ("crystal_mech",), (), 0),
++        ("migrate_class_deck_mech", ("class_deck_mech",), (), 0),
++    ):
++        if opts[flag]:
++            model_keys.update(models)
++            tok_keys.update(tokenizers)
++            reset_mask |= int(bits)
++    target_model = cfg.model.config()
++    if any(getattr(saved_model, f.name) != getattr(target_model, f.name)
++           for f in dataclasses.fields(ModelConfig) if f.name not in model_keys):
++        raise ValueError(f"{src}: checkpoint model_config does not match run")
++    if any(getattr(saved_tok, f.name) != getattr(cfg.tokenizer, f.name)
++           for f in dataclasses.fields(TokenizerConfig) if f.name not in tok_keys):
++        raise ValueError(f"{src}: checkpoint tokenizer does not match run")
++    saved_reset = saved.get("actor_reset_flags")
++    if type(saved_reset) is not int or (saved_reset ^ want["actor_reset_flags"]) & ~reset_mask:
++        raise ValueError(f"{src}: checkpoint actor_reset_flags do not match run")
++    expected_inputs2 = config_before(cfg.tokenizer) if cfg.migrate_inputs2 else cfg.tokenizer
++    if any(getattr(saved_tok, k) != getattr(expected_inputs2, k) for k in INPUTS2_KEYS):
++        raise ValueError(f"{src}: checkpoint inputs2 configuration does not match run")
++    with torch.random.fork_rng(devices=[]):
++        # Match the learner's birth seed without scheduling a CUDA RNG restore.
++        torch.set_rng_state(torch.Generator(device="cpu").manual_seed(cfg.seed).get_state())
++        tok = Tokenizer(vocab, cfg.tokenizer)
++        ppo = dataclasses.replace(cfg.ppo, micro_tokens=cfg.learner.micro_tokens) if cfg.learner.micro_tokens else cfg.ppo
++        if ppo.exit_coef > 0.0 and ppo.exit_dir and not Path(ppo.exit_dir).is_absolute():
++            ppo = dataclasses.replace(ppo, exit_dir=str(cfg.run_dir / ppo.exit_dir))
++        net = build_net(cfg, tok, catalog)
++        source_net = net if not migration else SpireNet(Tokenizer(vocab, saved_tok).layout, saved_model, catalog)
++        expected_state = source_net.state_dict()
++        for name in ("model", "ema"):
++            state = ck[name]
++            if state.keys() != expected_state.keys():
++                raise ValueError(f"{src}: checkpoint {name} tensor keys differ from model")
++            for key, expected in expected_state.items():
++                value = state[key]
++                if not isinstance(value, torch.Tensor) or value.shape != expected.shape or value.dtype != expected.dtype:
++                    raise ValueError(f"{src}: checkpoint {name}.{key} tensor shape/dtype differs")
++                if value.is_floating_point() and not bool(torch.isfinite(value).all()):
++                    raise ValueError(f"{src}: checkpoint {name}.{key} contains nonfinite values")
++        del source_net, expected_state, state, value
++        # Free the first deserialization before the exact loader reads the file.
++        del ck
++        teacher, teacher_hash = (load_teacher(ppo.kickstart.teacher, tok, catalog, cfg.model.config())
++                                 if ppo.kickstart.on else (None, ""))
++        learner = Learner(net, tok, ppo, device="cpu", fast=False, teacher=teacher, teacher_sha256=teacher_hash,
++                          release_file=cfg.run_dir / "KICK_RELEASE" if ppo.kickstart.on else None)
++        learner.load(src, restore_cuda_rng=False, **opts)
++        # Optimizer.load_state_dict checks group lengths but defers moment shapes until step().
++        for param, state in learner.opt.state.items():
++            if state:
++                for key in ("exp_avg", "exp_avg_sq"):
++                    if key not in state or state[key].shape != param.shape:
++                        raise ValueError(f"{src}: invalid optimizer {key} shape")
++                if "step" not in state or state["step"].numel() != 1:
++                    raise ValueError(f"{src}: invalid optimizer step")
++                if "max_exp_avg_sq" in state and state["max_exp_avg_sq"].shape != param.shape:
++                    raise ValueError(f"{src}: invalid optimizer max_exp_avg_sq shape")
++                if any(isinstance(v, torch.Tensor) and v.is_floating_point() and not bool(torch.isfinite(v).all())
++                       for v in state.values()):
++                    raise ValueError(f"{src}: optimizer state contains nonfinite values")
++
++
+ def fake_host_command(fake: FakeHostConfig, seed: int, latency_ms: float = 0.0) -> tuple[str, ...]:
+     args = [sys.executable, "-B", str(FAKE_HOST_SCRIPT), "--serve", "--seed", str(seed),
+             "--win-prob", str(fake.win_prob), "--mean-decisions", str(fake.mean_decisions),
+@@ -1448,6 +1656,11 @@
+     check_dual(cfg)
+     check_acting(cfg)
+     check_confident(cfg)
++    # The supervisor already validated the resume; never silently fall back if it disappeared.
++    ckpt = cfg.run_dir / "ckpt" / "latest.pt"
++    src = Path(cfg.resume_from) if cfg.resume_from else ckpt
++    if resume and (src.is_symlink() or not src.is_file()):
++        raise FileNotFoundError(f"{src}: --resume requires an existing regular checkpoint")
+     ls = cfg.learner
+     gcp = gc_policy() if cfg.topology == "processes" else None  # settled after the first completed update
+     placed = apply_placement(ls.priority, ls.cpus) if cfg.topology == "processes" else {}
+@@ -1489,56 +1702,8 @@
+                       rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
+                                      cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
+                       plan_k=plan_lib.k if plan_lib is not None else 0)
+-    ckpt = run_dir / "ckpt" / "latest.pt"
+-    src = Path(cfg.resume_from) if cfg.resume_from else ckpt
+-    if resume and cfg.resume_from and not src.exists():
+-        raise FileNotFoundError(f"--resume-from {src}: no such checkpoint")
+-    if cfg.migrate_public_history:
+-        assert resume and src.is_file(), "public-history migration requires an existing resume checkpoint"
+-    if cfg.migrate_seat_symmetry:
+-        assert resume and src.is_file(), "seat-symmetry migration requires an existing resume checkpoint"
+-    if cfg.migrate_coop_features:
+-        assert resume and src.is_file(), "co-op migration requires an existing resume checkpoint"
+-    if cfg.migrate_forecast:
+-        assert resume and src.is_file(), "forecast migration requires an existing resume checkpoint"
+-    if cfg.migrate_calc:
+-        assert resume and src.is_file(), "calc migration requires an existing resume checkpoint"
+-    if cfg.migrate_inputs2:
+-        assert resume and src.is_file(), "inputs2 migration requires an existing resume checkpoint"
+-    if cfg.migrate_rules or cfg.rules_free:
+-        assert resume and src.is_file(), "a rules-mode change requires an existing resume checkpoint"
+-    if cfg.migrate_critic:
+-        assert resume and src.is_file(), "critic migration requires an existing resume checkpoint"
+-    if cfg.migrate_plan:
+-        assert resume and src.is_file(), "plan migration requires an existing resume checkpoint"
+-    if cfg.migrate_structured_obs:
+-        assert resume and src.is_file(), "structured_obs migration requires an existing resume checkpoint"
+-    if cfg.migrate_public_inputs_v2:
+-        assert resume and src.is_file(), "public_inputs_v2 migration requires an existing resume checkpoint"
+-    if cfg.migrate_random_ban_input:
+-        assert resume and src.is_file(), "random-ban-input migration requires an existing resume checkpoint"
+-    if cfg.migrate_fool_mech:
+-        assert resume and src.is_file(), "fool_mech migration requires an existing resume checkpoint"
+-    if cfg.migrate_crystal_mech:
+-        assert resume and src.is_file(), "crystal_mech migration requires an existing resume checkpoint"
+-    if cfg.migrate_class_deck_mech:
+-        assert resume and src.is_file(), "class_deck_mech migration requires an existing resume checkpoint"
+-    if resume and src.exists():
+-        ck_extra = learner.load(src, allow_config_change=cfg.learner.allow_ppo_config_change,
+-                                migrate_public_history=cfg.migrate_public_history,
+-                                migrate_seat_symmetry=cfg.migrate_seat_symmetry,
+-                                migrate_coop_features=cfg.migrate_coop_features,
+-                                migrate_forecast=cfg.migrate_forecast, migrate_calc=cfg.migrate_calc,
+-                                migrate_inputs2=cfg.migrate_inputs2, migrate_rules=cfg.migrate_rules,
+-                                rules_free=cfg.rules_free,
+-                                reset_seat_symmetry_optimizer=cfg.reset_seat_symmetry_optimizer,
+-                                migrate_critic=cfg.migrate_critic, migrate_plan=cfg.migrate_plan,
+-                                migrate_structured_obs=cfg.migrate_structured_obs,
+-                                migrate_public_inputs_v2=cfg.migrate_public_inputs_v2,
+-                                migrate_random_ban_input=cfg.migrate_random_ban_input,
+-                                migrate_fool_mech=cfg.migrate_fool_mech,
+-                                migrate_crystal_mech=cfg.migrate_crystal_mech,
+-                                migrate_class_deck_mech=cfg.migrate_class_deck_mech)
++    if resume:
++        ck_extra = learner.load(src, **resume_load_kwargs(cfg))
+         # the inputs2 keys are the checkpoint's (older checkpoints: their defaults), or its migration's source state
+         # (notes/inputs2/contract.md 1)
+         saved_tok = build(TokenizerConfig, ck_extra["tokenizer"])
+@@ -2341,17 +2506,41 @@
+         check_hard_case(cfg)
+         check_random_ban(cfg)
+         check_potion_exploration(cfg)
++        self._run_lock = None
++        src = validate_run_paths(cfg, resume)
++        identity = checkpoint_identity(src) if src is not None else None
++        if src is not None:
++            preflight_resume(cfg, src)
++            if checkpoint_identity(src) != identity:
++                raise RuntimeError(f"{src}: checkpoint changed during preflight")
++        cfg.run_dir.mkdir(parents=True, exist_ok=True)
++        self._run_lock = acquire_run_lock(cfg.run_dir)
++        try:
++            # Repeat the path/identity checks while holding the destination lock.
++            validate_run_paths(cfg, resume)
++            if src is not None and checkpoint_identity(src) != identity:
++                raise RuntimeError(f"{src}: checkpoint changed before destination was reserved")
++            self._initialize(cfg, resume, plan_lib)
++        except BaseException:
++            self._release_run_lock()
++            raise
++
++    def _release_run_lock(self) -> None:
++        if getattr(self, "_run_lock", None) is not None:
++            self._run_lock.close()
++            self._run_lock = None
++
++    def _initialize(self, cfg: TrainConfig, resume: bool, plan_lib: PlanLibrary | None) -> None:
+         self.cfg = cfg
+         self.resume = resume
+         self.run_dir = cfg.run_dir
+-        self.run_dir.mkdir(parents=True, exist_ok=True)
++        state_path = self.run_dir / "train_state.json"
++        state = json.loads(state_path.read_text(encoding="utf-8")) if resume and state_path.exists() else {}
+         # Actors must wait for this learner's first publication, including when resuming an older checkpoint.
+         weights = self.run_dir / "weights"
+         (weights / "LATEST").unlink(missing_ok=True)
+         for acting in weights.glob("acting-*.pt"):
+             acting.unlink()
+-        state_path = self.run_dir / "train_state.json"
+-        state = json.loads(state_path.read_text(encoding="utf-8")) if resume and state_path.exists() else {}
+         if not resume:
+             for name in ("metrics.jsonl", "episodes.jsonl", "errors.jsonl", "train_state.json", "sampling.active.json",
+                          "practice_episodes.jsonl", "scout_episodes.jsonl", "scout_boss_doors.jsonl",
+@@ -2416,6 +2605,14 @@
+         self.stop_reason = self.stop_reason or reason
+ 
+     def run(self) -> int:
++        if self._run_lock is None:
++            raise RuntimeError("supervisor run lock is not held")
++        try:
++            return self._run_locked()
++        finally:
++            self._release_run_lock()
++
++    def _run_locked(self) -> int:
+         cfg = self.cfg
+         if cfg.hosts.real and (cfg.model.config().tactical_mech or cfg.model.config().class_deck_mech):
+             require_localization_tables()
+--- a/py/spire/learner.py
++++ b/py/spire/learner.py
+@@ -2636,7 +2636,7 @@
+              migrate_random_ban_input: bool = False,
+              migrate_fool_mech: bool = False,
+              migrate_crystal_mech: bool = False,
+-             migrate_class_deck_mech: bool = False) -> dict[str, Any]:
++             migrate_class_deck_mech: bool = False, restore_cuda_rng: bool = True) -> dict[str, Any]:
+         """Restore strictly, with explicit one-time history, seat-symmetry or co-op migration.
+ 
+         Migration is one-way and explicit. Old online/EMA weights and Adam states are preserved;
+@@ -2957,7 +2957,7 @@
+         self.ret_moments.load(ck["ret_moments"])
+         rng = ck["rng"]
+         torch.set_rng_state(rng["torch"])
+-        if "cuda" in rng and torch.cuda.is_available():
++        if restore_cuda_rng and "cuda" in rng and torch.cuda.is_available():
+             saved_cuda = list(rng["cuda"])
+             n_dev = torch.cuda.device_count()
+             if len(saved_cuda) == n_dev:
+--- a/py/tests/test_resume_lineage.py
++++ b/py/tests/test_resume_lineage.py
+@@ -15,7 +15,7 @@
+ from spire.rollout import RolloutConfig, RolloutStore, Segment, build_batch
+ from spire.synth import FakeHost, FakeHostConfig
+ from spire.tokenize import Tokenizer
+-from spire.train import Supervisor, build_net
++from spire.train import Supervisor, build_net, checkpoint_extra
+ from spire.vocab import Vocab
+ 
+ from test_learner import FAST, Harness, params
+@@ -25,10 +25,11 @@
+ def _close(supervisor: Supervisor) -> None:
+     for writer in (supervisor.metrics, supervisor.agg.episodes, supervisor.agg.errors):
+         writer.close()
++    supervisor._release_run_lock()
+ 
+ 
+ @pytest.mark.parametrize("resume", [False, True])
+-def test_every_supervisor_start_removes_acting_publications(tmp_path: Path, resume: bool) -> None:
++def test_invalid_supervisor_start_preserves_acting_publications(tmp_path: Path, resume: bool) -> None:
+     cfg = small_config(tmp_path, "startup")
+     weights = cfg.run_dir / "weights"
+     publisher = FileWeightPublisher(weights)
+@@ -37,13 +38,11 @@
+     unrelated = weights / "keep.txt"
+     unrelated.write_text("not an acting publication", encoding="utf-8")
+ 
+-    supervisor = Supervisor(cfg, resume=resume)
+-    try:
+-        assert not (weights / "LATEST").exists()
+-        assert list(weights.glob("acting-*.pt")) == []
+-        assert unrelated.read_text(encoding="utf-8") == "not an acting publication"
+-    finally:
+-        _close(supervisor)
++    with pytest.raises(FileNotFoundError if resume else FileExistsError):
++        Supervisor(cfg, resume=resume)
++    assert (weights / "LATEST").exists()
++    assert len(list(weights.glob("acting-*.pt"))) == 2
++    assert unrelated.read_text(encoding="utf-8") == "not an acting publication"
+ 
+ 
+ def test_resume_older_checkpoint_never_adopts_abandoned_branch(vocab: Vocab, tmp_path: Path) -> None:
+@@ -53,7 +52,7 @@
+     old = Learner(build_net(cfg, tok, None), tok, cfg.ppo, device="cpu", publisher=publisher)
+     old.version = old.updates = 3
+     checkpoint = cfg.run_dir / "ckpt" / "latest.pt"
+-    old.save(checkpoint)
++    old.save(checkpoint, extra=checkpoint_extra(cfg, vocab, None))
+     old.publish()
+     with torch.no_grad():
+         next(old.model.parameters()).add_(1.0)
+--- a/py/tests/test_h5_config.py
++++ b/py/tests/test_h5_config.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ import json
++from dataclasses import replace
+ from pathlib import Path
+ 
+ import pytest
+@@ -40,12 +41,20 @@
+ 
+ 
+ def test_migration_flags_are_not_persisted_for_ordinary_resume(tmp_path: Path) -> None:
+-    cfg = train.TrainConfig(run_root=str(tmp_path), run_name="migration",
+-                            model=train.ModelSection(seat_symmetry=True),
+-                            migrate_seat_symmetry=True, reset_seat_symmetry_optimizer=True)
++    from spire.learner import Learner
++    from spire.tokenize import Tokenizer
++    from test_train import small_config
++    source = small_config(tmp_path, "migration")
++    vocab, catalog = train.load_vocab(source)
++    tok = Tokenizer(vocab, source.tokenizer)
++    Learner(train.build_net(source, tok, catalog), tok, source.ppo, device="cpu").save(
++        source.run_dir / "ckpt" / "latest.pt", extra=train.checkpoint_extra(source, vocab, catalog))
++    cfg = replace(source, model=replace(source.model, seat_symmetry=True),
++                  migrate_seat_symmetry=True, reset_seat_symmetry_optimizer=True)
+     supervisor = train.Supervisor(cfg, resume=True)
+     for writer in (supervisor.metrics, supervisor.agg.episodes, supervisor.agg.errors):
+         writer.close()
++    supervisor._release_run_lock()
+     saved = train.load_config(cfg.run_dir / "config.json")
+     assert not saved.migrate_seat_symmetry and not saved.reset_seat_symmetry_optimizer
+     assert saved.model.config().seat_symmetry
+--- a/py/tests/test_coop_migration.py
++++ b/py/tests/test_coop_migration.py
+@@ -264,11 +264,19 @@
+ 
+ def test_one_time_flag_cleared_in_persisted_resume_config(tmp_path: Path) -> None:
+     from spire import train
+-    cfg = train.TrainConfig(run_root=str(tmp_path), run_name="migration", migrate_coop_features=True,
+-                            tokenizer=TokenizerConfig(coop_features=True, mend_target=True))
++    from dataclasses import replace
++    from test_train import small_config
++    source = small_config(tmp_path, "migration")
++    vocab, catalog = train.load_vocab(source)
++    tok = Tokenizer(vocab, source.tokenizer)
++    Learner(train.build_net(source, tok, catalog), tok, source.ppo, device="cpu").save(
++        source.run_dir / "ckpt" / "latest.pt", extra=train.checkpoint_extra(source, vocab, catalog))
++    cfg = replace(source, migrate_coop_features=True,
++                  tokenizer=TokenizerConfig(coop_features=True, mend_target=True))
+     supervisor = train.Supervisor(cfg, resume=True)
+     for writer in (supervisor.metrics, supervisor.agg.episodes, supervisor.agg.errors):
+         writer.close()
++    supervisor._release_run_lock()
+     saved = train.load_config(cfg.run_dir / "config.json")
+     assert not saved.migrate_coop_features
+     assert saved.tokenizer.coop_features and saved.tokenizer.mend_target
+--- /dev/null
++++ b/py/tests/test_safe_resume.py
+@@ -0,0 +1,150 @@
++"""No invalid resume or second supervisor may mutate a run's existing artifacts."""
++from __future__ import annotations
++
++import dataclasses
++from pathlib import Path
++
++import pytest
++import torch
++
++from spire.learner import Learner
++from spire.tokenize import Tokenizer
++from spire.train import Supervisor, build_net, checkpoint_extra, load_vocab
++
++from test_train import small_config
++
++
++def snapshot(root: Path) -> dict[str, bytes]:
++    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
++
++
++def checkpoint(cfg):
++    vocab, catalog = load_vocab(cfg)
++    tok = Tokenizer(vocab, cfg.tokenizer)
++    learner = Learner(build_net(cfg, tok, catalog), tok, cfg.ppo, device="cpu")
++    # Non-empty valid Adam state so a malformed moment can be exercised.
++    for param in learner.model.parameters():
++        param.grad = torch.ones_like(param)
++    learner.opt.step()
++    learner.opt.zero_grad()
++    learner.version = learner.updates = learner.ema_steps = 1
++    src = cfg.run_dir / "ckpt" / "latest.pt"
++    learner.save(src, extra=checkpoint_extra(cfg, vocab, catalog))
++    return src
++
++
++def sentinels(root: Path) -> None:
++    for rel in ("metrics.jsonl", "episodes.jsonl", "train_state.json", "STOP", "weights/LATEST",
++                "weights/acting-000010.pt", "config.json", "FAILED.json"):
++        p = root / rel
++        p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_text("{}" if p.suffix == ".json" else "sentinel")
++
++
++def close(supervisor: Supervisor) -> None:
++    for writer in (supervisor.metrics, supervisor.agg.episodes, supervisor.agg.errors):
++        writer.close()
++    supervisor._release_run_lock()
++
++
++def test_missing_resume_never_creates_run_directory(tmp_path: Path) -> None:
++    cfg = small_config(tmp_path, "missing")
++    with pytest.raises(FileNotFoundError, match="existing regular checkpoint"):
++        Supervisor(cfg, resume=True)
++    assert not cfg.run_dir.exists()
++
++
++def test_explicit_resume_from_without_resume_refused(tmp_path: Path) -> None:
++    cfg = small_config(tmp_path, "wrong-flag", resume_from=str(tmp_path / "missing.pt"))
++    with pytest.raises(ValueError, match="require --resume"):
++        Supervisor(cfg)
++    assert not cfg.run_dir.exists()
++
++
++@pytest.mark.parametrize("corruption", ["corrupt_bytes", "missing_ema", "counter", "vocab_hash",
++                                         "catalog_hash", "model_config", "tokenizer", "actor_reset_flags",
++                                         "shape", "dtype", "nan", "optimizer", "ppo", "rng"])
++def test_invalid_checkpoint_preserves_existing_run(tmp_path: Path, corruption: str) -> None:
++    cfg = small_config(tmp_path, corruption)
++    src = checkpoint(cfg)
++    sentinels(cfg.run_dir)
++    if corruption == "corrupt_bytes":
++        src.write_bytes(b"not a checkpoint")
++    else:
++        ck = torch.load(src, map_location="cpu", weights_only=True)
++        if corruption == "missing_ema":
++            del ck["ema"]
++        elif corruption == "counter":
++            ck["counters"]["updates"] = -1
++        elif corruption in ("vocab_hash", "catalog_hash", "actor_reset_flags"):
++            ck["extra"][corruption] ^= 1
++        elif corruption == "model_config":
++            ck["extra"]["model_config"]["n_heads"] = 1
++        elif corruption == "tokenizer":
++            ck["extra"]["tokenizer"]["pool_children"] = False
++        elif corruption in ("shape", "dtype", "nan"):
++            name = next(iter(ck["model"]))
++            before = ck["model"][name]
++            ck["model"][name] = (torch.zeros(1) if corruption == "shape" else
++                                 before.to(torch.float64) if corruption == "dtype" else
++                                 torch.full_like(before, float("nan")))
++        elif corruption == "optimizer":
++            ck["optimizer"]["state"][next(iter(ck["optimizer"]["state"]))]["exp_avg"] = torch.zeros(1)
++        elif corruption == "ppo":
++            ck["config"]["lr"] *= 2
++        else:
++            ck["rng"]["torch"] = torch.zeros(1, dtype=torch.uint8)
++        torch.save(ck, src)
++    before = snapshot(cfg.run_dir)
++    with pytest.raises(Exception):
++        Supervisor(cfg, resume=True)
++    assert snapshot(cfg.run_dir) == before
++
++
++def test_existing_fresh_or_external_branch_preserves_destination(tmp_path: Path) -> None:
++    source = small_config(tmp_path, "source")
++    path = checkpoint(source)
++    cfg = small_config(tmp_path, "branch", resume_from=str(path))
++    sentinels(cfg.run_dir)
++    before = snapshot(cfg.run_dir)
++    with pytest.raises(FileExistsError, match="must be empty"):
++        Supervisor(dataclasses.replace(cfg, resume_from=""))
++    with pytest.raises(FileExistsError, match="must be empty"):
++        Supervisor(cfg, resume=True)
++    assert snapshot(cfg.run_dir) == before
++
++
++def test_branch_valid_checkpoint_preserves_source_and_exclusive_destination(tmp_path: Path) -> None:
++    source = small_config(tmp_path, "source")
++    path = checkpoint(source)
++    cfg = small_config(tmp_path, "branch", resume_from=str(path))
++    before = snapshot(source.run_dir)
++    sup = Supervisor(cfg, resume=True)
++    try:
++        assert snapshot(source.run_dir) == before
++        assert (cfg.run_dir / "config.json").is_file()
++        # A legitimate same-directory resume has its own latest checkpoint.
++        branch_ckpt = cfg.run_dir / "ckpt" / "latest.pt"
++        branch_ckpt.parent.mkdir(parents=True)
++        branch_ckpt.write_bytes(path.read_bytes())
++        same = dataclasses.replace(cfg, resume_from="")
++        output = snapshot(cfg.run_dir)
++        with pytest.raises(RuntimeError, match="holds the run lock"):
++            Supervisor(same, resume=True)
++        assert snapshot(cfg.run_dir) == output
++    finally:
++        close(sup)
++    second = Supervisor(same, resume=True)
++    close(second)
++
++
++def test_ordinary_resume_no_metadata_optout(tmp_path: Path) -> None:
++    cfg = small_config(tmp_path, "legacy")
++    src = checkpoint(cfg)
++    ck = torch.load(src, map_location="cpu", weights_only=True)
++    del ck["extra"]["actor_reset_flags"]
++    torch.save(ck, src)
++    before = snapshot(cfg.run_dir)
++    with pytest.raises(ValueError, match="actor_reset_flags"):
++        Supervisor(cfg, resume=True)
++    assert snapshot(cfg.run_dir) == before
+--- a/py/scripts/smoke_train.py
++++ b/py/scripts/smoke_train.py
+@@ -81,7 +81,8 @@
+ 
+     # ---- panel evaluation: EMA / online weights (greedy) and the uniform baseline, paired
+     vocab = Vocab(make_synthetic_vocab())
+-    fake = build(FakeHostConfig, FAKE)
++    # Training still injects failures; statistical smoke evaluations require terminal outcomes.
++    fake = build(FakeHostConfig, {**FAKE, "abort_prob": 0.0})
+     results = {}
+     for kind in ("ema", "online", "uniform"):
+         hosts = make_hosts(HostSection(fake=fake, transport=a.transport), a.envs, seed=99, log_dir=run / "host-logs",
+@@ -98,7 +99,7 @@
+                 info = {"kind": "checkpoint", "checkpoint": str(ckpt), "version": version, "weights": kind,
+                         "mode": "greedy", "run": a.name}
+                 tag = f"{a.name}-v{version}-{kind}-greedy"
+-            res, path = evaluate(panel, policy, tok, hosts, tag=tag, policy_info=info,
++            res, path = evaluate(panel, policy, tok, hosts, tag=tag, policy_info={**info, "backend": "fake-subprocess"},
+                                  hosts_info="fake_spirehost --learnable (subprocess)")
+         finally:
+             for h in hosts:
+--- a/py/spire/evalpanel.py
++++ b/py/spire/evalpanel.py
+@@ -8,7 +8,8 @@
+   with a temperature) on real or fake hosts through :class:`spire.actor.Actor` in eval mode.
+   Every episode is appended to ``<result>.episodes.jsonl`` as it ends; the summary goes to
+   ``eval/results/<panel>/<tag>.json``. Failures (aborted / lost / ERROR / overflow) stay in the
+-  denominator: the reported win rate is wins / all episodes.
++  diagnostic denominator: the reported win rate is wins / all episodes. Incomplete or failed
++  results are ineligible for formal paired or sequential claims.
+ * Statistics: Wilson intervals (two-sided, and the one-sided lower bound for "rate > target"
+   claims), McNemar's exact test for two checkpoints on the same panel (pairs by seed and
+   configuration), Wald's SPRT for sequential claims.
+@@ -16,7 +17,7 @@
+ CLI::
+ 
+     python -B -m spire.evalpanel make --name dev-a0 --seeds 512 --lineups IRONCLAD SILENT --asc 0
+-    python -B -m spire.evalpanel eval --panel dev-a0 --checkpoint runs/x/ckpt/latest.pt [--fake]
++    python -B -m spire.evalpanel eval --panel dev-a0 --checkpoint runs/x/ckpt/latest.pt --fake
+     python -B -m spire.evalpanel compare A.json B.json
+     python -B -m spire.evalpanel sprt result.json --p0 0.9 --p1 0.95
+ """
+@@ -24,6 +25,7 @@
+ 
+ import argparse
+ import datetime as dt
++import hashlib
+ import json
+ import math
+ import sys
+@@ -40,12 +42,14 @@
+     ActorConfig,
+     EpisodeJob,
+     JobList,
++    MAX_ASCENSION,
+     Policy,
+     TorchPolicy,
+     UniformPolicy,
+     canonical_seed,
+     parse_lineup,
+     random_seed,
++    seed_to_wire,
+ )
+ from .host import Host, real_host_spec
+ from .metrics import EpisodeRecord, JsonlWriter, canonical_lineup, lineup_key, read_jsonl, wilson_interval, wilson_lower
+@@ -61,7 +65,7 @@
+ PANEL_DIR = REPO / "eval" / "panels"
+ RESULT_DIR = REPO / "eval" / "results"
+ __all__ = ["Panel", "make_panel", "save_panel", "load_panel", "evaluate", "summarize", "paired_compare",
+-           "mcnemar_exact", "SPRT", "wilson_interval", "wilson_lower", "load_policy_net", "load_catalog"]
++           "compare_results", "validate_complete_result", "mcnemar_exact", "SPRT", "wilson_interval", "wilson_lower", "load_policy_net", "load_catalog"]
+ 
+ 
+ # =========================================================================== panels
+@@ -79,6 +83,18 @@
+     def __post_init__(self) -> None:
+         lineups = tuple(canonical_lineup(lineup) for lineup in self.lineups)
+         assert len(set(lineups)) == len(lineups), "duplicate canonical panel lineups"
++        seeds = tuple(canonical_seed(s) for s in self.seeds)
++        if not seeds or not lineups or not self.ascensions:
++            raise ValueError("panel needs seeds, lineups and ascensions")
++        if len(set(seeds)) != len(seeds):
++            raise ValueError("duplicate canonical panel seeds")
++        for seed in seeds:
++            seed_to_wire(seed)  # validate exact host seed grammar
++        if any(type(a) is not int or not 0 <= a <= MAX_ASCENSION for a in self.ascensions):
++            raise ValueError("invalid panel ascensions")
++        if len(set(self.ascensions)) != len(self.ascensions):
++            raise ValueError("duplicate panel ascensions")
++        object.__setattr__(self, "seeds", seeds)
+         object.__setattr__(self, "lineups", lineups)
+ 
+     @property
+@@ -88,7 +104,8 @@
+     def jobs(self, vocab: Vocab, configs: Sequence[tuple[str, int]] | None = None) -> list[EpisodeJob]:
+         """Every seed once per configuration, seed-major (configurations interleave over time)."""
+         cfgs = [(canonical_lineup(lu), a) for lu, a in configs] if configs is not None else self.configs
+-        assert len(set(cfgs)) == len(cfgs), "duplicate canonical panel configurations"
++        if not cfgs or len(set(cfgs)) != len(cfgs) or not set(cfgs) <= set(self.configs):
++            raise ValueError("evaluation configurations must be a nonempty unique subset of the frozen panel")
+         ids = {lu: parse_lineup(lu, vocab) for lu, _ in cfgs}
+         return [EpisodeJob(ids[lu], lu, a, s, f"{i}") for i, s in enumerate(self.seeds) for lu, a in cfgs]
+ 
+@@ -98,7 +115,7 @@
+ 
+     @classmethod
+     def from_dict(cls, d: Mapping[str, Any]) -> "Panel":
+-        return cls(d["name"], tuple(d["seeds"]), tuple(d["lineups"]), tuple(int(a) for a in d["ascensions"]),
++        return cls(d["name"], tuple(d["seeds"]), tuple(d["lineups"]), tuple(d["ascensions"]),
+                    d.get("created", ""), d.get("generator", {}))
+ 
+ 
+@@ -115,7 +132,7 @@
+         if s not in taken:
+             taken.add(s)
+             seeds.append(s)
+-    return Panel(name, tuple(seeds), tuple(lineups), tuple(int(a) for a in ascensions),
++    return Panel(name, tuple(seeds), tuple(lineups), tuple(ascensions),
+                  dt.datetime.now().isoformat(timespec="seconds"),
+                  {"source": "csprng" if rng_seed is None else "pcg64", "rng_seed": rng_seed})
+ 
+@@ -125,8 +142,9 @@
+     directory.mkdir(parents=True, exist_ok=True)
+     path = directory / f"{panel.name}.json"
+     if path.exists():
+-        if load_panel(path).seeds != panel.seeds:
+-            raise FileExistsError(f"panel {panel.name!r} exists with different seeds: panels are frozen")
++        existing = load_panel(path)
++        if (existing.seeds, existing.lineups, existing.ascensions) != (panel.seeds, panel.lineups, panel.ascensions):
++            raise FileExistsError(f"panel {panel.name!r} exists with different seeds/configurations: panels are frozen")
+         return path
+     path.write_text(json.dumps(panel.to_dict(), indent=1), encoding="utf-8")
+     return path
+@@ -253,15 +271,96 @@
+ 
+ 
+ def _pair_key(r: Mapping[str, Any]) -> tuple[str, str, int]:
+-    return r["seed"], canonical_lineup(r["lineup"]), int(r["ascension"])
++    if not isinstance(r, Mapping) or not isinstance(r.get("seed"), str) or not isinstance(r.get("lineup"), str):
++        raise ValueError("episode key must contain seed and lineup strings")
++    seed = canonical_seed(r["seed"])
++    seed_to_wire(seed)
++    asc = r.get("ascension")
++    if type(asc) is not int or not 0 <= asc <= MAX_ASCENSION:
++        raise ValueError("invalid episode ascension")
++    try:
++        return seed, canonical_lineup(r["lineup"]), asc
++    except AssertionError as exc:
++        raise ValueError("invalid episode lineup") from exc
++
++
++def _key_digest(keys: Iterable[tuple[str, str, int]]) -> str:
++    """Order-independent fingerprint of the exact expected canonical keys (no raw seeds in metadata)."""
++    payload = json.dumps(sorted(keys), separators=(",", ":")).encode("utf-8")
++    return hashlib.sha256(payload).hexdigest()
++
++
++def _index_episodes(records: Sequence[Mapping[str, Any]], *, require_finished: bool = True
++                    ) -> dict[tuple[str, str, int], bool]:
++    index: dict[tuple[str, str, int], bool] = {}
++    for r in records:
++        key = _pair_key(r)
++        if key in index:
++            raise ValueError("duplicate canonical episode key")
++        if require_finished and r.get("result") not in ("win", "loss"):
++            raise ValueError("nonterminal or failed episode; not eligible for statistical claims")
++        index[key] = r["result"] == "win"
++    return index
++
++
++def validate_complete_result(result: Mapping[str, Any]) -> list[dict[str, Any]]:
++    """Fail closed for claims: only newly attested, complete, failure-free frozen panel results."""
++    required = {"panel", "policy", "episodes", "expected_episodes", "completed_episodes", "partial",
++                "stop_reason", "expected_key_sha256", "summary"}
++    if not required <= result.keys():
++        raise ValueError("result is missing validation metadata (legacy or incomplete result)")
++    eps = result["episodes"]
++    n = result["expected_episodes"]
++    if (not isinstance(eps, list) or type(n) is not int or n <= 0
++            or type(result["completed_episodes"]) is not int
++            or result["completed_episodes"] != n or len(eps) != n
++            or result["partial"] is not False or result["stop_reason"] != "complete"):
++        raise ValueError("result is incomplete or has inconsistent counts")
++    index = _index_episodes(eps)
++    if _key_digest(index) != result["expected_key_sha256"]:
++        raise ValueError("actual episode keys do not match the frozen expected key digest")
++    if not isinstance(result["policy"], Mapping) or not isinstance(result["summary"], Mapping):
++        raise ValueError("invalid result policy/summary metadata")
++    backend = result["policy"].get("backend")
++    if backend not in ("real", "fake-in-process", "fake-subprocess"):
++        raise ValueError("result has no explicit backend provenance")
++    if backend == "real":
++        if any(type(result["policy"].get(k)) is not int or result["policy"][k] == 0
++               for k in ("vocab_hash", "catalog_hash")):
++            raise ValueError("real result is missing expected frame hashes")
++        if type(result["policy"].get("reset_flags")) is not int:
++            raise ValueError("real result is missing RESET flag provenance")
++    expected_summary = summarize(eps)
++    if result["summary"].keys() != expected_summary.keys():
++        raise ValueError("result summary configurations disagree with episode rows")
++    for group, expected in expected_summary.items():
++        actual = result["summary"][group]
++        if not isinstance(actual, Mapping) or any(actual.get(k) != expected[k]
++                                                   for k in ("n", "wins", "win_rate", "failures")):
++            raise ValueError("result summary disagrees with episode rows")
++    return eps
++
++
++def compare_results(a: Mapping[str, Any], b: Mapping[str, Any]) -> dict[str, Any]:
++    """Compare complete summary files; fake results are diagnostic, never evidence about the real game."""
++    ea, eb = validate_complete_result(a), validate_complete_result(b)
++    if a["panel"] != b["panel"] or a["expected_key_sha256"] != b["expected_key_sha256"]:
++        raise ValueError("results belong to different frozen panel keys")
++    if a["policy"]["backend"] != b["policy"]["backend"]:
++        raise ValueError("cannot compare unlike evaluation backends")
++    if a["policy"]["backend"] == "real" and any(a["policy"][k] != b["policy"][k]
++                                                 for k in ("vocab_hash", "catalog_hash")):
++        raise ValueError("real result frame hashes differ")
++    return {"backend": a["policy"]["backend"], **paired_compare(ea, eb)}
+ 
+ 
+ def paired_compare(a: Sequence[Mapping[str, Any]], b: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+     """McNemar on episodes matched by (seed, lineup, ascension); per configuration and pooled.
+     ``a_only`` = pairs A won and B did not, ``b_only`` the reverse; ``diff`` = A rate - B rate."""
+-    ia = {_pair_key(r): r["result"] == "win" for r in a}
+-    ib = {_pair_key(r): r["result"] == "win" for r in b}
+-    common = sorted(set(ia) & set(ib))
++    ia, ib = _index_episodes(a), _index_episodes(b)
++    if not ia or ia.keys() != ib.keys():
++        raise ValueError("paired comparison requires identical, nonempty canonical episode key sets")
++    common = sorted(ia)
+     groups: dict[str, list[tuple[str, str, int]]] = {"all": common}
+     for k in common:
+         groups.setdefault(lineup_key(k[1], k[2]), []).append(k)
+@@ -334,6 +433,7 @@
+     stop_reason: str
+     strata: dict[str, dict[str, Any]] = field(default_factory=dict)  # summarize_strata (act-1 variant)
+     decisions: int = 0
++    expected_key_sha256: str = ""
+ 
+     def to_dict(self) -> dict[str, Any]:
+         return asdict(self)
+@@ -374,6 +474,13 @@
+     """
+     assert max_episode_decisions >= 0
+     assert round_budget_s > 0
++    if policy_info.get("backend") == "real":
++        hashes = (policy_info.get("vocab_hash"), policy_info.get("catalog_hash"))
++        if (not hosts or any(type(h) is not int or h == 0 for h in hashes)
++                or any(h.expected_hashes != hashes for h in hosts)):
++            raise ValueError("real evaluation requires matching expected frame hashes on every host")
++    jobs = panel.jobs(tokenizer.vocab, configs)
++    expected_keys = {(j.seed, j.lineup, j.ascension) for j in jobs}
+     out = out_dir / panel.name
+     out.mkdir(parents=True, exist_ok=True)
+     ep_log = JsonlWriter(out / f"{tag}.episodes.jsonl")
+@@ -389,7 +496,6 @@
+             episodes.append(d)
+         ep_log.write(d)
+ 
+-    jobs = panel.jobs(tokenizer.vocab, configs)
+     started = dt.datetime.now().isoformat(timespec="seconds")
+     t0 = time.monotonic()
+     stop_reason = "complete"
+@@ -420,14 +526,18 @@
+         counters = actor.run(round_stopped)
+     finally:
+         ep_log.close()
+-    partial = len(episodes) < len(jobs)
+-    assert len(episodes) <= len(jobs)
+-    assert not partial or stop_reason != "complete", f"evaluation incomplete: {len(episodes)} of {len(jobs)}"
++    actual_keys = _index_episodes(episodes, require_finished=False).keys()
++    if not actual_keys <= expected_keys:
++        raise ValueError("evaluation returned episode keys outside the requested panel")
++    partial = actual_keys != expected_keys
++    if partial and stop_reason == "complete":
++        raise ValueError(f"evaluation incomplete: {len(episodes)} of {len(jobs)}")
+     if not partial:
+         stop_reason = "complete"
+-    res = EvalResult(panel.name, tag, dict(policy_info), episodes, summarize(episodes), started,
++    info = {**policy_info, "reset_flags": flags}
++    res = EvalResult(panel.name, tag, info, episodes, summarize(episodes), started,
+                      time.monotonic() - t0, hosts_info, len(jobs), len(episodes), partial, stop_reason,
+-                     summarize_strata(episodes), counters.decisions)
++                     summarize_strata(episodes), counters.decisions, _key_digest(expected_keys))
+     path = out / f"{tag}.json"
+     path.write_text(json.dumps(res.to_dict(), indent=1), encoding="utf-8")
+     return res, path
+@@ -492,17 +602,21 @@
+         hosts = make_hosts(cfg.hosts, ev.envs, seed=(cfg.seed * 100 + 99) * 100 + cfg.run_start,
+                            log_dir=cfg.run_dir / "host-logs", name="eval",
+                            expected_hashes=(vocab.hash, catalog.hash if catalog is not None else 0)
+-                           if cfg.hosts.real else None)
++                           if cfg.hosts.real or cfg.hosts.command else None)
+         tag = f"{cfg.run_name}-v{version}-{ev.weights}-{mode}"
+         t_round = time.monotonic()
+         try:
++            ckpt_rf = extra.get("actor_reset_flags")
+             res, path = evaluate(panel, policy, tok, hosts, tag=tag, stop=stop.is_set,
++                                 reset_flags=int(ckpt_rf) & ~int(ResetFlag.HIDDEN) if ckpt_rf is not None else None,
+                                  max_episode_decisions=ev.max_episode_decisions,
+                                  round_budget_s=ev.round_budget_s,
+                                  out_dir=Path(ev.results_dir) if ev.results_dir else RESULT_DIR,
+                                  policy_info={"kind": "checkpoint", "checkpoint": str(ckpt), "version": version,
+                                               "weights": ev.weights, "mode": mode, "temperature": ev.temperature,
+-                                              "run": cfg.run_name, "periodic": True},
++                                              "run": cfg.run_name, "periodic": True,
++                                              "backend": "real" if cfg.hosts.real or cfg.hosts.command else "fake-subprocess",
++                                              "vocab_hash": vocab.hash, "catalog_hash": catalog.hash if catalog is not None else 0},
+                                  hosts_info=f"{ev.envs} evaluator hosts of the training run")
+         finally:
+             policy.close()
+@@ -555,8 +669,11 @@
+     ev.add_argument("--weights", choices=("ema", "online"), default="ema")
+     ev.add_argument("--temperature", type=float, default=0.0, help="0 = greedy")
+     ev.add_argument("--envs", type=int, default=16)
+-    ev.add_argument("--host-cmd", nargs="+", default=None, help="SpireHost command line")
+-    ev.add_argument("--fake-proc", action="store_true", help="fake hosts as subprocesses (default: in-process)")
++    backend = ev.add_mutually_exclusive_group(required=True)
++    backend.add_argument("--real", action="store_true", help="real SpireHost from configured launch spec")
++    backend.add_argument("--host-cmd", nargs="+", default=None, help="explicit real SpireHost command line")
++    backend.add_argument("--fake", action="store_true", help="fake hosts in-process (diagnostics only)")
++    backend.add_argument("--fake-proc", action="store_true", help="fake hosts as subprocesses (diagnostics only)")
+     ev.add_argument("--fake-learnable", action="store_true")
+     ev.add_argument("--fake-mean-decisions", type=float, default=300.0)
+     ev.add_argument("--tag", default=None)
+@@ -569,7 +686,7 @@
+     cp = sub.add_parser("compare", help="paired McNemar comparison of two results on one panel")
+     cp.add_argument("a")
+     cp.add_argument("b")
+-    sp = sub.add_parser("sprt", help="sequential test of a result's episodes (in play order)")
++    sp = sub.add_parser("sprt", help="retrospective sequential diagnostic (canonical key order)")
+     sp.add_argument("result")
+     sp.add_argument("--p0", type=float, required=True)
+     sp.add_argument("--p1", type=float, required=True)
+@@ -583,21 +700,42 @@
+         print(save_panel(panel))
+         return 0
+     if a.cmd == "compare":
+-        print(json.dumps(paired_compare(load_episodes(a.a), load_episodes(a.b)), indent=1))
++        try:
++            print(json.dumps(compare_results(load_result(a.a), load_result(a.b)), indent=1))
++        except (ValueError, TypeError, KeyError, OSError) as exc:
++            cp.error(str(exc))
+         return 0
+     if a.cmd == "sprt":
+-        eps = load_episodes(a.result)
++        try:
++            eps = validate_complete_result(load_result(a.result))
++        except (ValueError, TypeError, KeyError, OSError) as exc:
++            sp.error(str(exc))
+         if a.config:
+             eps = [e for e in eps if lineup_key(e["lineup"], e["ascension"]) == a.config]
++        if len({lineup_key(e["lineup"], e["ascension"]) for e in eps}) != 1:
++            sp.error("SPRT requires one nonempty configuration; choose --config")
++        # Independent of concurrent host completion order. This retrospective diagnostic
++        # does not establish a prospectively registered sequential stopping rule.
++        eps = sorted(eps, key=_pair_key)
+         t = SPRT(a.p0, a.p1, a.alpha, a.beta)
+         t.run(e["result"] == "win" for e in eps)
+-        print(json.dumps(t.as_dict(), indent=1))
++        print(json.dumps({**t.as_dict(), "retrospective": True}, indent=1))
+         return 0
+ 
++    real = bool(a.real or a.host_cmd)
++    if real and a.fake_learnable:
++        ev.error("--fake-learnable is only valid with explicit fake mode")
+     panel = load_panel(a.panel)
+     eval_reset_flags: int | None = None
+     if a.uniform:
+-        vocab = Vocab(make_synthetic_vocab())
++        if real:
++            spec = real_host_spec()
++            vocab = Vocab.load(spec.vocab)
++            catalog = Catalog.load(spec.catalog, vocab)
++            expected_hashes = (vocab.hash, catalog.hash)
++        else:
++            vocab = Vocab(make_synthetic_vocab())
++            expected_hashes = None
+         tok = Tokenizer(vocab)
+         policy: Policy = UniformPolicy(0)
+         info: dict[str, Any] = {"kind": "uniform"}
+@@ -606,6 +744,7 @@
+         if a.checkpoint is None:
+             ap.error("--checkpoint or --uniform is required")
+         net, tok, version, extra = load_policy_net(a.checkpoint, device=a.device, weights=a.weights)
++        expected_hashes = (int(extra["vocab_hash"]), int(extra["catalog_hash"])) if real else None
+         if a.mask_reward_relic_before_card is not None:
+             tok.config = replace(tok.config, mask_reward_relic_before_card=(a.mask_reward_relic_before_card == "on"))
+         ckpt_rf = extra.get("actor_reset_flags")
+@@ -621,16 +760,21 @@
+         if tok.config.mask_reward_relic_before_card or a.mask_reward_relic_before_card is not None:
+             info["mask_reward_relic_before_card"] = tok.config.mask_reward_relic_before_card
+         tag = a.tag or f"{extra.get('run')}-v{version}-{a.weights}-{mode}"
+-    fake = FakeHostConfig(learnable=a.fake_learnable, mean_decisions=a.fake_mean_decisions, hashes=False)
+-    if a.host_cmd:
+-        hosts = make_hosts(HostSection(command=tuple(a.host_cmd)), a.envs, seed=0,
+-                           log_dir=REPO / "runs" / "host-logs" / "eval", name="eval")
+-        hinfo = " ".join(a.host_cmd)
++    fake = FakeHostConfig(learnable=a.fake_learnable, mean_decisions=a.fake_mean_decisions, hashes=False, abort_prob=0.0)
++    if real:
++        if expected_hashes is None or not all(expected_hashes):
++            ev.error("real hosts require nonzero checkpoint vocab/catalog hashes")
++        info.update(backend="real", vocab_hash=expected_hashes[0], catalog_hash=expected_hashes[1])
++        hosts = make_hosts(HostSection(real=a.real, command=tuple(a.host_cmd or ())), a.envs, seed=0,
++                           log_dir=REPO / "runs" / "host-logs" / "eval", name="eval", expected_hashes=expected_hashes)
++        hinfo = " ".join(a.host_cmd) if a.host_cmd else "real SpireHost launch spec"
+     elif a.fake_proc:
++        info["backend"] = "fake-subprocess"
+         hosts = make_hosts(HostSection(fake=fake), a.envs, seed=0, log_dir=REPO / "runs" / "host-logs" / "eval",
+                            name="eval")
+         hinfo = "fake_spirehost (subprocess)"
+     else:
++        info["backend"] = "fake-in-process"
+         hosts = _fake_hosts(a.envs, fake, 0)
+         hinfo = "FakeHost (in-process)"
+     try:
+@@ -644,6 +788,9 @@
+     print(f"{res.completed_episodes}/{res.expected_episodes} episodes; "
+           f"{'partial' if res.partial else 'complete'} ({res.stop_reason})")
+     print(json.dumps(res.summary, indent=1))
++    if res.partial or res.summary["all"]["failures"]:
++        print("evaluation is not eligible for statistical claims (partial or failures)", file=sys.stderr)
++        return 2
+     return 0
+ 
+ 
+--- a/py/tests/test_eval_limits.py
++++ b/py/tests/test_eval_limits.py
+@@ -171,6 +171,9 @@
+     panel = make_panel("periodic", 4, ["IRONCLAD"], [0], rng_seed=4)
+     monkeypatch.setattr(evalpanel, "ensure_eval_panel", lambda cfg: panel)
+     tok = Tokenizer(vocab)
++    expected_flags = evalpanel.reset_flags_for(tok.config.forecast, calc=tok.config.calc,
++        map_in_combat=tok.config.route_summary, known_draw_positions=tok.config.known_draw_positions,
++        structured_obs=tok.config.structured_obs, public_inputs_v2=tok.config.public_inputs_v2)
+     hosts: list[TimedHost] = []
+     policies: list[ClosingPolicy] = []
+     placements: list[dict[str, Any]] = []
+@@ -184,7 +187,7 @@
+ 
+     def load(*args: Any, **kwargs: Any) -> tuple[Any, Tokenizer, int, dict[str, Any]]:
+         placements.append(kwargs)
+-        return object(), tok, len(placements), {}
++        return object(), tok, len(placements), {"actor_reset_flags": int(evalpanel.ResetFlag.HIDDEN) | expected_flags}
+ 
+     def policy(*args: Any, **kwargs: Any) -> ClosingPolicy:
+         policy_args.append(kwargs)
+@@ -219,6 +222,9 @@
+     assert all(p["use_graphs"] for p in policy_args)
+     for kind, slot, record in messages:
+         assert kind == "eval" and slot == 0
++        result = evalpanel.load_result(record["path"])
++        assert result["policy"]["backend"] == "fake-subprocess"
++        assert result["policy"]["reset_flags"] == expected_flags
+         assert record["partial"] and record["stop_reason"] == "round_budget"
+         assert record["completed_episodes"] == record["episodes"] == record["summary"]["all"]["n"] == 2
+         assert record["expected_episodes"] == 4 and record["decisions"] == 5
+--- /dev/null
++++ b/py/tests/test_eval_validation.py
+@@ -0,0 +1,135 @@
++"""VAL-003: strict panel identity, explicit backends, real frame hashes, failure-free comparisons."""
++from copy import deepcopy
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from spire import evalpanel as ep
++from spire.schema import ResetFlag
++
++
++def _rows():
++    return [
++        {"seed": "000000000001", "lineup": "IRONCLAD", "ascension": 0, "result": "win", "floor": 51},
++        {"seed": "000000000002", "lineup": "IRONCLAD", "ascension": 0, "result": "loss", "floor": 12},
++    ]
++
++
++def _result(backend="real"):
++    rows = _rows()
++    return {
++        "panel": "synthetic-test", "policy": {"backend": backend, "vocab_hash": 11, "catalog_hash": 22, "reset_flags": 3},
++        "episodes": rows, "expected_episodes": 2, "completed_episodes": 2, "partial": False,
++        "stop_reason": "complete", "summary": ep.summarize(rows),
++        "expected_key_sha256": ep._key_digest(ep._pair_key(r) for r in rows),
++    }
++
++
++@pytest.mark.parametrize("mutate,match", [
++    (lambda x: x["episodes"].append(deepcopy(x["episodes"][0])), "counts"),
++    (lambda x: x["episodes"][1].update(seed="OOOOOOOOOOOI"), "duplicate"),
++    (lambda x: x["episodes"][1].update(seed="000000000003"), "expected key"),
++    (lambda x: x["episodes"][1].update(result="error"), "failed episode"),
++    (lambda x: x["episodes"][1].update(result="decision_cap"), "failed episode"),
++    (lambda x: x["episodes"][1].update(ascension=1.5), "ascension"),
++    (lambda x: x.update(partial=True), "incomplete"),
++    (lambda x: x.update(stop_reason="shutdown"), "incomplete"),
++    (lambda x: x.update(completed_episodes=1), "counts"),
++    (lambda x: x["policy"].pop("backend"), "backend"),
++    (lambda x: x["policy"].update(catalog_hash=0), "frame hashes"),
++    (lambda x: x["policy"].pop("reset_flags"), "RESET flag"),
++    (lambda x: x.pop("expected_key_sha256"), "metadata"),
++    (lambda x: x["summary"]["all"].update(wins=2), "summary"),
++])
++def test_strict_complete_result_rejects_ineligible(mutate, match):
++    result = _result()
++    mutate(result)
++    with pytest.raises(ValueError, match=match):
++        ep.validate_complete_result(result)
++
++
++def test_pairing_does_not_silently_intersect_or_count_errors():
++    a, b = _rows(), _rows()
++    assert ep.paired_compare(a, list(reversed(b)))["all"]["pairs"] == 2
++    with pytest.raises(ValueError, match="key sets"):
++        ep.paired_compare(a, b[:1])
++    with pytest.raises(ValueError, match="duplicate"):
++        ep.paired_compare(a, b + [b[0]])
++    b[0]["result"] = "lost"
++    with pytest.raises(ValueError, match="failed episode"):
++        ep.paired_compare(a, b)
++
++
++def test_complete_pair_requires_same_backend_panel_and_real_hashes():
++    a, b = _result(), _result()
++    b["episodes"].reverse()
++    assert ep.compare_results(a, b)["all"]["pairs"] == 2
++    b["panel"] = "different"
++    with pytest.raises(ValueError, match="different frozen"):
++        ep.compare_results(a, b)
++    b["panel"] = a["panel"]
++    b["policy"]["backend"] = "fake-in-process"
++    with pytest.raises(ValueError, match="unlike"):
++        ep.compare_results(a, b)
++    b["policy"].update(backend="real", catalog_hash=33)
++    with pytest.raises(ValueError, match="hashes differ"):
++        ep.compare_results(a, b)
++
++
++def test_panel_rejects_duplicate_canonical_seed_and_ascensions():
++    with pytest.raises(ValueError, match="duplicate canonical"):
++        ep.Panel("duplicate", ("000000000001", "OOOOOOOOOOOI"), ("IRONCLAD",), (0,))
++    with pytest.raises(ValueError, match="duplicate panel ascensions"):
++        ep.Panel("duplicate", ("000000000001",), ("IRONCLAD",), (0, 0))
++    with pytest.raises(ValueError, match="invalid panel ascensions"):
++        ep.Panel("bad", ("000000000001",), ("IRONCLAD",), (True,))
++
++
++@pytest.mark.parametrize("backend_args,backend,expected", [
++    (["--host-cmd", "real-host-wrapper"], "real", (11, 22)),
++    (["--real"], "real", (11, 22)),
++    (["--fake-proc"], "fake-subprocess", None),
++    (["--fake"], "fake-in-process", None),
++])
++def test_cli_backend_selection_hashes_and_provenance(monkeypatch, backend_args, backend, expected):
++    panel = ep.Panel("test", ("000000000001",), ("IRONCLAD",), (0,))
++    monkeypatch.setattr(ep, "load_panel", lambda path: panel)
++    tok = SimpleNamespace(config=SimpleNamespace(mask_reward_relic_before_card=False))
++    flags = int(ResetFlag.HIDDEN) | 3
++    monkeypatch.setattr(ep, "load_policy_net", lambda *a, **k: (
++        object(), tok, 42, {"vocab_hash": 11, "catalog_hash": 22, "actor_reset_flags": flags}
++    ))
++    monkeypatch.setattr(ep, "TorchPolicy", lambda *a, **k: object())
++    seen = {}
++    host = SimpleNamespace(close=lambda: seen.update(closed=True))
++
++    def make_hosts(sec, envs, **kw):
++        seen.update(hashes=kw.get("expected_hashes"), section=sec)
++        return [host]
++
++    def evaluate(*a, **kw):
++        seen.update(info=kw["policy_info"], flags=kw["reset_flags"])
++        return SimpleNamespace(partial=False, expected_episodes=1, completed_episodes=1,
++                               stop_reason="complete", summary={"all": {"failures": {}}}), Path("mock.json")
++
++    monkeypatch.setattr(ep, "make_hosts", make_hosts)
++    monkeypatch.setattr(ep, "_fake_hosts", lambda *a, **k: [host])
++    monkeypatch.setattr(ep, "evaluate", evaluate)
++    assert ep.main(["eval", "--panel", "test", "--checkpoint", "fake.pt", *backend_args]) == 0
++    assert seen["info"]["backend"] == backend and seen["flags"] == 3
++    assert seen.get("hashes") == expected
++    assert seen["closed"]
++
++
++def test_eval_command_requires_one_backend():
++    for args in ([], ["--host-cmd", "real", "--fake"]):
++        with pytest.raises(SystemExit) as exc:
++            ep.main(["eval", "--panel", "test", "--uniform", *args])
++        assert exc.value.code == 2
++
++def test_evaluate_cannot_attest_unchecked_real_host():
++    panel = ep.Panel("test", ("000000000001",), ("IRONCLAD",), (0,))
++    with pytest.raises(ValueError, match="on every host"):
++        ep.evaluate(panel, None, None, [SimpleNamespace(expected_hashes=None)], tag="test",
++                    policy_info={"backend": "real", "vocab_hash": 11, "catalog_hash": 22})
+--- a/py/tests/test_metrics_eval.py
++++ b/py/tests/test_metrics_eval.py
+@@ -18,6 +18,7 @@
+     make_panel,
+     mcnemar_exact,
+     paired_compare,
++    compare_results,
+     save_panel,
+     summarize,
+ )
+@@ -123,6 +124,8 @@
+     assert save_panel(p, tmp_path) == path  # identical: fine
+     with pytest.raises(FileExistsError):
+         save_panel(make_panel("t", 300, ["IRONCLAD"], [0], rng_seed=2), tmp_path)
++    with pytest.raises(FileExistsError, match="configurations"):
++        save_panel(Panel(p.name, p.seeds, p.lineups, (0,)), tmp_path)
+     q = make_panel("u", 50, ["IRONCLAD"], [0], exclude=p.seeds)  # CSPRNG
+     assert not set(q.seeds) & set(p.seeds) and q.generator["source"] == "csprng"
+ 
+@@ -137,6 +140,9 @@
+     assert s["all"]["n"] == 10 and s["all"]["wins"] == 6 and s["all"]["win_rate"] == 0.6
+     assert s["IRONCLAD|A0"]["failures"] == {"lost": 1}
+     b = _records(["win", "loss", "win", "win", "loss", "loss", "win", "win", "loss", "win"])
++    with pytest.raises(ValueError, match="failed episode"):
++        paired_compare(a, b)
++    a[-1]["result"] = "loss"
+     c = paired_compare(a, b)["all"]
+     assert (c["pairs"], c["both"], c["a_only"], c["b_only"], c["neither"]) == (10, 3, 3, 3, 1)
+     assert c["p_mcnemar"] == 1.0 and c["diff"] == 0.0 and c["a_rate"] == 0.6
+@@ -146,11 +152,11 @@
+     panel = Panel("fakepanel", tuple(make_panel("x", 12, ["IRONCLAD"], [0], rng_seed=3).seeds),
+                   ("IRONCLAD", "SILENT+DEFECT"), (0, 10))
+     tok = Tokenizer(vocab)
+-    cfg = FakeHostConfig(mean_decisions=30, hashes=False)
++    cfg = FakeHostConfig(mean_decisions=30, hashes=False, abort_prob=0.0)
+ 
+     def run(tag: str, seed: int) -> dict:
+         hosts = [FakeHost(vocab, seed=10 + i, config=cfg) for i in range(5)]
+-        res, path = evaluate(panel, UniformPolicy(seed), tok, hosts, tag=tag, policy_info={"kind": "uniform"},
++        res, path = evaluate(panel, UniformPolicy(seed), tok, hosts, tag=tag, policy_info={"kind": "uniform", "backend": "fake-in-process"},
+                              out_dir=tmp_path)
+         assert path.exists() and (tmp_path / "fakepanel" / f"{tag}.episodes.jsonl").exists()
+         assert len(res.episodes) == 48 and res.summary["all"]["n"] == 48
+@@ -163,6 +169,7 @@
+     assert {key(e): e["result"] for e in r1["episodes"]} == {key(e): e["result"] for e in r2["episodes"]}
+     cmp = paired_compare(load_episodes(tmp_path / "fakepanel" / "a.json"),
+                          load_episodes(tmp_path / "fakepanel" / "b.episodes.jsonl"))
++    assert compare_results(r1, r2)["backend"] == "fake-in-process"
+     assert cmp["all"]["pairs"] == 48 and cmp["all"]["a_only"] == cmp["all"]["b_only"] == 0
+ 
+ 
+--- a/py/tests/test_reward_relic_mask.py
++++ b/py/tests/test_reward_relic_mask.py
+@@ -852,6 +852,7 @@
+             "--envs", "1",
+             "--device", "cpu",
+             "--tag", f"ep-{cli_val}",
++            "--fake",
+             "--mask-reward-relic-before-card", cli_val,
+         ])
+         assert rc == 0
+diff --git a/host/SpireHost.Obs/Tests/LeakTests.cs b/host/SpireHost.Obs/Tests/LeakTests.cs
+index d121675..35e2292 100644
+--- a/host/SpireHost.Obs/Tests/LeakTests.cs
++++ b/host/SpireHost.Obs/Tests/LeakTests.cs
+@@ -1,5 +1,7 @@
+ using System;
+ using System.Collections.Generic;
++using System.Buffers.Binary;
++using System.Globalization;
+ using System.Diagnostics;
+ using System.Linq;
+ using System.Reflection;
+@@ -233,7 +235,7 @@ public sealed class LeakProbe : IEpisodeObserver
+             crystal.FillPublicView();
+         }
+         _enc.EncodeDecision(d, _episode, 0, 0);
+-        return _enc.Payload.ToArray();
++        return CheckedPayload(_enc);
+     }
+ 
+     /// <summary>A CARD_SELECT prompt over the live draw pile (classes from PublicCardKey, as the CARD_SELECT owner must build them).</summary>
+@@ -264,7 +266,18 @@ public sealed class LeakProbe : IEpisodeObserver
+             d.Add(Verb.SelectCard, 0, GameRef.OfCard(classes[i], i));
+         }
+         _enc.EncodeDecision(d, _episode, 0, 0);
+-        return _enc.Payload.ToArray();
++        return CheckedPayload(_enc);
++    }
++
++    // Count the actual emitted tables, not just the requested flags. The frame is fully encoded in these probes.
++    public readonly SortedDictionary<int, long> FrameTableCounts = new SortedDictionary<int, long>();
++
++    private byte[] CheckedPayload(ObsEncoder enc)
++    {
++        byte[] bytes = enc.Payload.ToArray();
++        int tables = LeakTests.ReadTableCount(bytes);
++        FrameTableCounts[tables] = FrameTableCounts.GetValueOrDefault(tables) + 1;
++        return bytes;
+     }
+ 
+     private static readonly int[] IgnoredWords = { Hd.EpisodeId, Hd.StepId, Hd.AutoSteps, Hd.HostUs };
+@@ -1391,19 +1404,176 @@ public sealed class LeakProbe : IEpisodeObserver
+ }
+ 
+ /// <summary>
+-/// --leak-test [--runs N] [--every K] [--hp N] [--label L] [--policy-seed P]: the leak probe on scenario states and whole runs.
++/// --leak-test [--runs N] [--every K] [--hp N] [--label L] [--policy-seed P] [--reset-flags N | --structured-refs]: the leak probe on scenario states and whole runs.
+ /// --label / --policy-seed choose another sample of whole runs (obs verifier finding F4: the labels were fixed, so a rerun
+ /// could only reproduce the same sample); --hp 0 plays them at natural HP. The defaults are the gate's sample.
+ /// </summary>
+ public static class LeakTests
+ {
++    // The legacy suite deliberately enables map/deck and tests split team votes. Keep that coverage unchanged when
++    // no explicit RESET mask is requested. An explicit mask uses the production factory, including OFF bits.
++    private const int LegacyFlags = ResetFlag.AutoSingle | ResetFlag.MapInCombat | ResetFlag.DeckInCombat
++        | ResetFlag.UpgradePreviews | ResetFlag.TargetPreviews;
++    private const int SupportedExplicitFlags = LegacyFlags | ResetFlag.Forecast | ResetFlag.Calc | ResetFlag.StructuredRefs
++        | ResetFlag.AskEverySeat | ResetFlag.OfferUndoEndTurn;
++
++    private static readonly string[] LeakOptionNames =
++    {
++        "leak-test", "runs", "every", "hp", "label", "policy-seed", "seats", "out", "reset-flags", "structured-refs",
++        // executable-level options
++        "game-dir", "vocab-dir", "game-log", "patch-report",
++    };
++
++    private static string? FlagError(int flags, bool team)
++    {
++        if ((flags & ~SupportedExplicitFlags) != 0)
++        {
++            // Elision is transport-level, known draw order needs a different P1 perturbation, and other extensions
++            // need their own coverage review. None may be reported as tested merely because the host supports them.
++            return $"--leak-test cannot audit reset flags 0x{flags:X}: unsupported bits 0x{flags & ~SupportedExplicitFlags:X}";
++        }
++        if ((flags & ResetFlag.Calc) != 0 && (flags & ResetFlag.TargetPreviews) == 0)
++        {
++            return "CALC requires TARGET_PREVIEWS (same rule as production RESET)";
++        }
++        if (!team && (flags & (ResetFlag.AskEverySeat | ResetFlag.OfferUndoEndTurn)) != 0)
++        {
++            return "multi-seat RESET flags require --seats 2-4";
++        }
++        if (team && (flags & ResetFlag.AskEverySeat) == 0)
++        {
++            return "team leak tests require ASK_EVERY_SEAT for the earlier-vote control; team-vote mode is not audited";
++        }
++        return null;
++    }
++
++    private static string? ParseFlags(Args a, bool team, out int? flags)
++    {
++        flags = null;
++        string? error = a.SwitchValueError("structured-refs");
++        if (error != null)
++        {
++            return error;
++        }
++        // Args.Has is false for "0"; zero is nevertheless a real RESET. Check Keys for presence.
++        if (!a.Keys.Contains("reset-flags", StringComparer.OrdinalIgnoreCase))
++        {
++            return null;
++        }
++        if (a.Keys.Contains("structured-refs", StringComparer.OrdinalIgnoreCase))
++        {
++            return "choose either --reset-flags or the legacy --structured-refs switch, not both";
++        }
++        if (!int.TryParse(a.Get("reset-flags"), NumberStyles.None, CultureInfo.InvariantCulture, out int parsed))
++        {
++            return "--reset-flags requires a nonnegative decimal int32 mask";
++        }
++        flags = parsed;
++        return FlagError(parsed, team);
++    }
++
++    private static EncoderOptions LeakOptions(bool structuredRefs, int? resetFlags, bool team)
++    {
++        if (resetFlags.HasValue)
++        {
++            string? bad = FlagError(resetFlags.Value, team);
++            if (bad != null || structuredRefs)
++            {
++                throw new ArgumentException(bad ?? "explicit reset flags cannot be combined with structuredRefs");
++            }
++        }
++        return EncoderOptions.FromResetFlags(resetFlags ?? (LegacyFlags | (structuredRefs ? ResetFlag.StructuredRefs : 0)), 0, -1);
++    }
++
++    private static EpisodeOptions EpisodeOpts(EpisodeOptions o, EncoderOptions enc, int? resetFlags)
++    {
++        // Explicit RESET mode matches ProtocolServer's policy-facing driver options (the harness still sets scenario
++        // caps / debug HP for coverage). The default legacy test has its original driver options.
++        if (resetFlags is int flags)
++        {
++            o.AutoSingle = (flags & ResetFlag.AutoSingle) != 0;
++            o.AutoGold = true;
++            o.DeferAutoGoldOnGoldRelic = enc.UseBowlerHatOrderFix;
++            o.AllowAbandon = false;
++            o.TeamVotes = (flags & ResetFlag.AskEverySeat) == 0;
++            o.OfferUndoEndTurn = (flags & ResetFlag.OfferUndoEndTurn) != 0;
++        }
++        return o;
++    }
++
++    private static object Configuration(EncoderOptions enc, bool structuredRefs, int? resetFlags)
++    {
++        EpisodeOptions ep = EpisodeOpts(new EpisodeOptions(), enc, resetFlags);
++        return new
++        {
++            mode = resetFlags.HasValue ? "explicit_reset" : "legacy_coverage",
++            requested_reset_flags = resetFlags,
++            encoder_reset_flags = resetFlags ?? (LegacyFlags | (structuredRefs ? ResetFlag.StructuredRefs : 0)),
++            enc.MapInCombat, enc.DeckInCombat, enc.UpgradePreviews, enc.TargetPreviews, enc.Forecast, enc.Calc,
++            enc.KnownDrawPositions, enc.StructuredRefs, enc.PublicInputsV2, enc.ViewMode, enc.ViewSeat,
++            ep.AutoSingle, ep.AutoGold, ep.TeamVotes, ep.OfferUndoEndTurn, ep.DeferAutoGoldOnGoldRelic, ep.AllowAbandon,
++            expected_frame_tables = ExpectedTables(enc),
++        };
++    }
++
++    private static int ExpectedTables(EncoderOptions enc) => SchemaV1.NTables + (enc.Forecast ? 1 : 0)
++        + (enc.Calc ? 3 : 0) + (enc.StructuredRefs ? 1 : 0) + (enc.PublicInputsV2 ? 6 : 0);
++
++    internal static int ReadTableCount(byte[] frame) => frame.Length >= (Hd.NTables + 1) * 4
++        ? BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(Hd.NTables * 4, 4)) : -1;
++
++    private static bool TableCountsOk(EncoderOptions enc, SortedDictionary<int, long> counts) =>
++        counts.Count == 1 && counts.GetValueOrDefault(ExpectedTables(enc)) > 0;
++
++    // A deterministic regression inside the existing leak/selftest paths: changing the harness back to an initializer
++    // or silently dropping an explicit mask fails even before the expensive game scenarios run.
++    private static void CheckConfigurationRegression()
++    {
++        EncoderOptions prod = LeakOptions(false, 795, false);
++        EpisodeOptions ep = EpisodeOpts(new EpisodeOptions(), prod, 795);
++        EncoderOptions zero = LeakOptions(false, 0, false);
++        EncoderOptions legacy = LeakOptions(true, null, false);
++        if (!(prod.MapInCombat && !prod.DeckInCombat && prod.UpgradePreviews && prod.TargetPreviews && prod.Forecast && prod.Calc
++            && !prod.StructuredRefs && !prod.PublicInputsV2 && prod.ViewMode == 0 && prod.ViewSeat == -1 && ExpectedTables(prod) == 20
++            && ep.AutoSingle && ep.AutoGold && !ep.OfferUndoEndTurn && ep.TeamVotes
++            && !zero.MapInCombat && !zero.DeckInCombat && !zero.UpgradePreviews && !zero.TargetPreviews && !zero.Forecast && !zero.Calc
++            && legacy.DeckInCombat && legacy.StructuredRefs && !legacy.Forecast && !legacy.Calc))
++        {
++            throw new InvalidOperationException("leak audit RESET option regression");
++        }
++        bool Parses(string[] input, int? expected) => ParseFlags(Args.Parse(input), false, out int? got) == null && got == expected;
++        if (!Parses(new[] { "--leak-test", "--reset-flags", "0" }, 0)
++            || !Parses(new[] { "--leak-test", "--reset-flags", "795" }, 795)
++            || !Parses(new[] { "--leak-test" }, null)
++            || ParseFlags(Args.Parse(new[] { "--leak-test", "--reset-flags" }), false, out _) == null
++            || ParseFlags(Args.Parse(new[] { "--leak-test", "--reset-flags", "795", "--structured-refs" }), false, out _) == null
++            || FlagError(ResetFlag.Calc, false) == null || FlagError(ResetFlag.ElideUnchanged, false) == null
++            || FlagError(ResetFlag.KnownDrawPositions, false) == null || FlagError(1 << 30, false) == null
++            || FlagError(ResetFlag.OfferUndoEndTurn, false) == null || FlagError(795, true) == null
++            || FlagError(795 | ResetFlag.AskEverySeat, true) != null)
++        {
++            throw new InvalidOperationException("leak audit RESET argument regression");
++        }
++    }
++
+     public static int Run(HostSession session, Args a)
+     {
++        string[] unknown = a.Keys.Except(LeakOptionNames, StringComparer.OrdinalIgnoreCase).ToArray();
++        int seats = a.GetInt("seats", 1);
++        string? error = unknown.Length > 0 ? "--leak-test does not accept: --" + string.Join(", --", unknown)
++            : seats < 1 || seats > 4 ? "--seats must be 1-4" : null;
++        int? resetFlags = null;
++        error ??= ParseFlags(a, seats > 1, out resetFlags);
++        if (error != null)
++        {
++            Console.Error.WriteLine("fatal: " + error);
++            return 1;
++        }
+         bool ok;
+-        bool structuredRefs = a.Has("structured-refs") || (a.GetInt("reset-flags", 0) & ResetFlag.StructuredRefs) != 0;
+-        object result = a.GetInt("seats", 1) > 1
+-            ? ExecuteTeam(session, ObsModule.Current, a.GetInt("seats", 4), a.GetInt("runs", 6), a.GetInt("every", 5), a.GetInt("hp", 99999), out ok, a.Get("label", "OBS-LEAK-TEAM"), a.GetULong("policy-seed", 7900), structuredRefs)
+-            : Execute(session, ObsModule.Current, a.GetInt("runs", 12), a.GetInt("every", 5), a.GetInt("hp", 99999), out ok, a.Get("label", "OBS-LEAK"), a.GetULong("policy-seed", 7700), structuredRefs);
++        bool structuredRefs = a.Has("structured-refs");
++        object result = seats > 1
++            ? ExecuteTeam(session, ObsModule.Current, seats, a.GetInt("runs", 6), a.GetInt("every", 5), a.GetInt("hp", 99999), out ok, a.Get("label", "OBS-LEAK-TEAM"), a.GetULong("policy-seed", 7900), structuredRefs, resetFlags)
++            : Execute(session, ObsModule.Current, a.GetInt("runs", 12), a.GetInt("every", 5), a.GetInt("hp", 99999), out ok, a.Get("label", "OBS-LEAK"), a.GetULong("policy-seed", 7700), structuredRefs, resetFlags);
+         HostJson.Emit(result, a.Get("out"));
+         return ok ? 0 : 4;
+     }
+@@ -1424,13 +1594,15 @@ public static class LeakTests
+     /// --leak-test --seats N (2-4): the leak probe in TEAM view on multi-seat scenario states and whole runs (phase H5).
+     /// Every seat is asked for its own votes (TeamVotes off), so that MAP frames with earlier votes occur.
+     /// </summary>
+-    public static object ExecuteTeam(HostSession session, ObsRuntime.Loaded l, int seats, int runs, int every, int hp, out bool ok, string label = "OBS-LEAK-TEAM", ulong policySeedBase = 7900, bool structuredRefs = false)
++    public static object ExecuteTeam(HostSession session, ObsRuntime.Loaded l, int seats, int runs, int every, int hp, out bool ok, string label = "OBS-LEAK-TEAM", ulong policySeedBase = 7900, bool structuredRefs = false, int? resetFlags = null)
+     {
++        CheckConfigurationRegression();
+         Stopwatch wall = Stopwatch.StartNew();
+         ObsEncoder enc = ObsRuntime.NewEncoder(l);
+-        enc.Options = new EncoderOptions { MapInCombat = true, DeckInCombat = true, UpgradePreviews = true, TargetPreviews = true, StructuredRefs = structuredRefs };
++        enc.Options = LeakOptions(structuredRefs, resetFlags, team: true);
+         LeakProbe probe = new LeakProbe(enc, l.Templates, 4343, team: true) { Every = every };
+         List<object> episodes = new List<object>();
++        bool episodesOk = true;
+         string[] Lineup(int index)
+         {
+             string[] r = new string[seats];
+@@ -1508,21 +1680,23 @@ public static class LeakTests
+                     StopWhen = ctx => jumped && !ctx.CombatManager.IsInProgress && AllMapsOpen(ctx) && !combat,
+                 },
+             };
+-            EpisodeResult r = session.RunEpisode(spec, new RandomLegalPolicy((ulong)(3300 + k2++)), new EpisodeOptions { MaxPolicyDecisions = combat ? 500 : 400, MaxCombatTurns = 25 }, probe);
++            EpisodeResult r = session.RunEpisode(spec, new RandomLegalPolicy((ulong)(3300 + k2++)), EpisodeOpts(new EpisodeOptions { MaxPolicyDecisions = combat ? 500 : 400, MaxCombatTurns = 25 }, enc.Options, resetFlags), probe);
+             probe.Every = saved;
++            episodesOk &= r.Abort == null;
+             episodes.Add(new { scenario = s.name, outcome = r.Outcome.ToString(), r.TruncatedBy, abort = r.Abort?.Signature });
+         }
+         for (int i = 0; i < runs; i++)
+         {
+             EpisodeSpec spec = new EpisodeSpec { Seed = HostSession.SeedFromLabel(label + ":" + i), Characters = Lineup(i), Ascension = i % 2 == 0 ? 0 : 10 };
+-            EpisodeResult r = session.RunEpisode(spec, new RandomLegalPolicy(policySeedBase + (ulong)i), new EpisodeOptions { DebugForcedHp = hp, MaxPolicyDecisions = 2500, MaxCombatTurns = 40 }, probe);
++            EpisodeResult r = session.RunEpisode(spec, new RandomLegalPolicy(policySeedBase + (ulong)i), EpisodeOpts(new EpisodeOptions { DebugForcedHp = hp, MaxPolicyDecisions = 2500, MaxCombatTurns = 40 }, enc.Options, resetFlags), probe);
++            episodesOk &= r.Abort == null;
+             episodes.Add(new { seed = r.Seed, lineup = string.Join("+", spec.Characters), outcome = r.Outcome.ToString(), r.TruncatedBy, floor = r.TotalFloor, abort = r.Abort?.Signature });
+         }
+         // every perturbation and every control must have been applied at least once: a leak test that never ran proves nothing
+         bool negativesOk = probe.Stats.Values.Where(s => !s.Control).All(s => s.Failed == 0 && s.Applied > 0);
+         bool controlsOk = probe.Stats.Values.Where(s => s.Control).All(s => s.Failed == 0 && s.Applied > 0);
+-        bool episodesOk = true;
+-        ok = negativesOk && controlsOk && probe.NotRestored == 0 && episodesOk;
++        bool tablesOk = TableCountsOk(enc.Options, probe.FrameTableCounts);
++        ok = negativesOk && controlsOk && probe.NotRestored == 0 && tablesOk && (!resetFlags.HasValue || episodesOk);
+         return new
+         {
+             kind = "obs-leak-test-team",
+@@ -1531,6 +1705,10 @@ public static class LeakTests
+             view = "TEAM",
+             wall_s = Math.Round(wall.Elapsed.TotalSeconds, 1),
+             probes = probe.Probes,
++            configuration = Configuration(enc.Options, structuredRefs, resetFlags),
++            frame_table_counts = probe.FrameTableCounts,
++            frame_table_counts_ok = tablesOk,
++            episodes_no_abort = episodesOk,
+             every,
+             not_restored = probe.NotRestored,
+             not_restored_examples = probe.NotRestoredExamples,
+@@ -1543,13 +1721,15 @@ public static class LeakTests
+         };
+     }
+ 
+-    public static object Execute(HostSession session, ObsRuntime.Loaded l, int runs, int every, int hp, out bool ok, string label = "OBS-LEAK", ulong policySeedBase = 7700, bool structuredRefs = false)
++    public static object Execute(HostSession session, ObsRuntime.Loaded l, int runs, int every, int hp, out bool ok, string label = "OBS-LEAK", ulong policySeedBase = 7700, bool structuredRefs = false, int? resetFlags = null)
+     {
++        CheckConfigurationRegression();
+         Stopwatch wall = Stopwatch.StartNew();
+         ObsEncoder enc = ObsRuntime.NewEncoder(l);
+-        enc.Options = new EncoderOptions { MapInCombat = true, DeckInCombat = true, UpgradePreviews = true, TargetPreviews = true, StructuredRefs = structuredRefs };
++        enc.Options = LeakOptions(structuredRefs, resetFlags, team: false);
+         LeakProbe probe = new LeakProbe(enc, l.Templates, 4242) { Every = every };
+         List<object> episodes = new List<object>();
++        bool episodesOk = true;
+         // scenario states with relics, potions, powers and many enemies (the temporary handlers fill only part of the contexts)
+         (string name, string ch, Func<RunContext, Task> setup)[] scenarios =
+         {
+@@ -1585,27 +1765,34 @@ public static class LeakTests
+                 probe.Every = 1;
+             }
+             EpisodeResult r = ScenarioRunner.Run(session, "obs-leak-" + s.name, s.setup, character: s.ch, policy: new RandomLegalPolicy((ulong)(3100 + k++)), observer: probe,
+-                options: new EpisodeOptions { MaxPolicyDecisions = 300, MaxCombatTurns = 25 });
++                options: EpisodeOpts(new EpisodeOptions { MaxPolicyDecisions = 300, MaxCombatTurns = 25 }, enc.Options, resetFlags));
+             probe.Every = savedEvery;
++            episodesOk &= r.Abort == null;
+             episodes.Add(new { scenario = s.name, outcome = r.Outcome.ToString(), r.TruncatedBy, abort = r.Abort?.Signature });
+         }
+         for (int i = 0; i < runs; i++)
+         {
+             EpisodeSpec spec = new EpisodeSpec { Seed = HostSession.SeedFromLabel(label + ":" + i), Characters = new[] { DriverCommands.AllCharacters[i % 6] }, Ascension = i % 2 == 0 ? 0 : 10 };
+-            EpisodeResult r = session.RunEpisode(spec, new RandomLegalPolicy(policySeedBase + (ulong)i), new EpisodeOptions { DebugForcedHp = hp, MaxPolicyDecisions = 1500, MaxCombatTurns = 40 }, probe);
++            EpisodeResult r = session.RunEpisode(spec, new RandomLegalPolicy(policySeedBase + (ulong)i), EpisodeOpts(new EpisodeOptions { DebugForcedHp = hp, MaxPolicyDecisions = 1500, MaxCombatTurns = 40 }, enc.Options, resetFlags), probe);
++            episodesOk &= r.Abort == null;
+             episodes.Add(new { seed = r.Seed, character = spec.Characters[0], outcome = r.Outcome.ToString(), r.TruncatedBy, floor = r.TotalFloor, abort = r.Abort?.Signature });
+         }
+         // every perturbation and every control must have been applied at least once: a leak test that never ran proves nothing
+-        object chest = ChestAb(session, l, out bool chestOk);
++        object chest = ChestAb(session, l, out bool chestOk, structuredRefs, resetFlags);
+         bool negativesOk = chestOk && probe.Stats.Values.Where(s => !s.Control).All(s => s.Failed == 0 && s.Applied > 0);
+         bool controlsOk = probe.Stats.Values.Where(s => s.Control).All(s => s.Failed == 0 && s.Applied > 0);
+-        ok = negativesOk && controlsOk && probe.NotRestored == 0;
++        bool tablesOk = TableCountsOk(enc.Options, probe.FrameTableCounts);
++        ok = negativesOk && controlsOk && probe.NotRestored == 0 && tablesOk && (!resetFlags.HasValue || episodesOk);
+         return new
+         {
+             kind = "obs-leak-test",
+             ok,
+             wall_s = Math.Round(wall.Elapsed.TotalSeconds, 1),
+             probes = probe.Probes,
++            configuration = Configuration(enc.Options, structuredRefs, resetFlags),
++            frame_table_counts = probe.FrameTableCounts,
++            frame_table_counts_ok = tablesOk,
++            episodes_no_abort = episodesOk,
+             every,
+             not_restored = probe.NotRestored,
+             not_restored_examples = probe.NotRestoredExamples,
+@@ -1626,6 +1813,8 @@ public static class LeakTests
+         public byte[]? Chest;
+         public byte[]? FirstRelicPage;
+         public string? RelicOnPage;
++        public readonly SortedDictionary<int, long> FrameTableCounts = new SortedDictionary<int, long>();
++        public bool EpisodeNoAbort;
+ 
+         public TreasureFrames(ObsEncoder enc)
+         {
+@@ -1643,13 +1832,16 @@ public static class LeakTests
+                 return;
+             }
+             _enc.EncodeDecision(decision, 1, 0, 0);
++            byte[] frame = _enc.Payload.ToArray();
++            int tables = ReadTableCount(frame);
++            FrameTableCounts[tables] = FrameTableCounts.GetValueOrDefault(tables) + 1;
+             if (decision.SubKind == (int)TreasurePhase.Chest)
+             {
+-                Chest ??= _enc.Payload.ToArray();
++                Chest ??= frame;
+             }
+             else if (FirstRelicPage == null && decision.Context is TreasureContext tc && tc.Relics.Count > 0)
+             {
+-                FirstRelicPage = _enc.Payload.ToArray();
++                FirstRelicPage = frame;
+                 RelicOnPage = tc.Relics[0].Id.Entry;
+             }
+         }
+@@ -1670,19 +1862,19 @@ public static class LeakTests
+     /// Pass: the CHEST page frames are byte-identical (the policy cannot see the content); positive control: the RELIC
+     /// page frames differ (the replacement really changed what the chest holds).
+     /// </summary>
+-    public static object ChestAb(HostSession session, ObsRuntime.Loaded l, out bool ok)
++    public static object ChestAb(HostSession session, ObsRuntime.Loaded l, out bool ok, bool structuredRefs = false, int? resetFlags = null)
+     {
+         List<object> rows = new List<object>();
+         ok = true;
+         foreach ((string ch, bool potion) in new[] { ("DEFECT", true), ("SILENT", false), ("IRONCLAD", true) })
+         {
+             ObsEncoder enc = ObsRuntime.NewEncoder(l);
+-            enc.Options = new EncoderOptions { MapInCombat = true, DeckInCombat = true, UpgradePreviews = true, TargetPreviews = true };
++            enc.Options = LeakOptions(structuredRefs, resetFlags, team: false);
+             string? original = null, replacement = null;
+             TreasureFrames Play(bool perturb)
+             {
+                 TreasureFrames frames = new TreasureFrames(enc);
+-                ScenarioRunner.Run(session, "obs-leak-chest-ab", async ctx =>
++                EpisodeResult r = ScenarioRunner.Run(session, "obs-leak-chest-ab", async ctx =>
+                 {
+                     if (potion)
+                     {
+@@ -1702,18 +1894,23 @@ public static class LeakTests
+                         }
+                     }
+                 }, character: ch, seed: HostSession.SeedFromLabel("OBS-LEAK-CHEST:" + ch), policy: new FirstActionPolicy(), observer: frames,
+-                    options: new EpisodeOptions { MaxPolicyDecisions = 40 });
++                    options: EpisodeOpts(new EpisodeOptions { MaxPolicyDecisions = 40 }, enc.Options, resetFlags));
++                frames.EpisodeNoAbort = r.Abort == null;
+                 return frames;
+             }
+             TreasureFrames a = Play(false);
+             TreasureFrames b = Play(true);
+             bool chestSame = a.Chest != null && b.Chest != null && LeakProbe.Same(a.Chest, b.Chest);
+             bool relicDiffers = a.FirstRelicPage != null && b.FirstRelicPage != null && !LeakProbe.Same(a.FirstRelicPage, b.FirstRelicPage);
+-            bool rowOk = chestSame && relicDiffers && replacement != null;
++            bool tablesOk = TableCountsOk(enc.Options, a.FrameTableCounts) && TableCountsOk(enc.Options, b.FrameTableCounts);
++            bool rowOk = chestSame && relicDiffers && replacement != null && tablesOk
++                && (!resetFlags.HasValue || (a.EpisodeNoAbort && b.EpisodeNoAbort));
+             ok &= rowOk;
+             rows.Add(new
+             {
+                 character = ch, potion_in_belt = potion, ok = rowOk, chest_page_frames_identical = chestSame, relic_page_frames_differ = relicDiffers,
++                frame_table_counts_a = a.FrameTableCounts, frame_table_counts_b = b.FrameTableCounts, frame_table_counts_ok = tablesOk,
++                episodes_no_abort = a.EpisodeNoAbort && b.EpisodeNoAbort,
+                 chest_frame_bytes = a.Chest?.Length, relic_in_chest = original, replaced_by = replacement, relic_page_a = a.RelicOnPage, relic_page_b = b.RelicOnPage,
+             });
+         }
+diff --git a/host/SpireHost.Obs/ObsCommands.cs b/host/SpireHost.Obs/ObsCommands.cs
+index f308bb5..6ce4d34 100644
+--- a/host/SpireHost.Obs/ObsCommands.cs
++++ b/host/SpireHost.Obs/ObsCommands.cs
+@@ -26,7 +26,7 @@ public static class ObsCommands
+         "               [--allow-debug-options [--hp N]]            (debug options: see host/README.md, test-only switches)\n" +
+         "       --export-vocab DIR --merge OLD_VOCAB_JSON            (append-only; DIR must not be the shipped vocabulary directory)\n" +
+         "obs:   --selftest [--runs N] [--quick] [--cases a,b]\n" +
+-        "       --leak-test [--runs N] [--every K] [--hp N] [--label L] [--policy-seed P]\n" +
++        "       --leak-test [--runs N] [--every K] [--hp N] [--label L] [--policy-seed P] [--reset-flags N | --structured-refs]\n" +
+         "       --golden DIR [--runs N] [--hp N] [--characters A,B] [--seed-base S]   (frames for the Python checker)\n" +
+         "       --sample-frames DIR [--per-kind N]                   (at least N frames of every DecisionKind + index.json)\n" +
+         "       --bench-encode [--runs N] [--hp N] [--seats N | --lineup A+B] [--out FILE]";
+diff --git a/host/README.md b/host/README.md
+index 76e63d0..5cc305d 100644
+--- a/host/README.md
++++ b/host/README.md
+@@ -304,7 +304,7 @@ All run on the production configuration; each prints one JSON document and exits
+ | `fidelity --selftest [--runs N]` | every fidelity patch's real-branch check, the assertions' negative tests, the ledger checks, the audit site table, a fuzz (reference run: `--runs 60`) |
+ | `fidelity --site-table`, `fidelity --scan` | every non-presentation TestMode audit site -> patch / invariant / module / no-op; static scans for unguarded UI singletons and natives |
+ | `obs --selftest [--runs N] [--quick] [--cases vocab,keys,audit,serve_args,fuzz,scenarios,protocol,special,real_special,enemy_turn,sel_count,calc_fool,structured_obs,calc_shiv,calc_insatiable,leak]` | encoder, protocol and leak tests on the real handlers. `audit`: static IL audit of the encoder AND of the driver's public views against the hidden-information blacklist, with a canary; `calc_*` and `structured_obs`: section "Observation options" |
+-| `obs --leak-test [--runs N] [--every K] [--hp N] [--label L] [--policy-seed P] [--seats N] [--structured-refs \| --reset-flags N]` | the hidden-information perturbation suite at scale (`--label` / `--policy-seed`: another sample of runs; `--hp 0`: natural HP; default forced HP 99999; `--structured-refs` or a flags word with bit 12: the frames carry table 20 too). `--seats 2..4`: the TEAM-view suite on multi-seat scenarios and runs (every seat's piles / RNG / unopened rewards, the vote RNGs, other seats' closed screens; controls on teammates' hands, gold, status, votes) |
++| `obs --leak-test [--runs N] [--every K] [--hp N] [--label L] [--policy-seed P] [--seats N] [--structured-refs \| --reset-flags N]` | the hidden-information perturbation suite at scale (`--label` / `--policy-seed`: another sample of runs; `--hp 0`: natural HP; default forced HP 99999; `--structured-refs`: legacy coverage with table 20 too). Explicit `--reset-flags N` instead uses production encoder and driver options for the supported mask, including OFF bits (795 gives Forecast + Calc, map on, deck off, 20 tables). Unsupported flags, mixed legacy/explicit options, and CALC without TARGET_PREVIEWS are rejected. TEAM explicit masks must include ASK_EVERY_SEAT to exercise earlier votes. The result reports effective options and verifies emitted table counts; no explicit mask retains the legacy suite. `--seats 2..4`: the TEAM-view suite on multi-seat scenarios and runs (every seat's piles / RNG / unopened rewards, the vote RNGs, other seats' closed screens; controls on teammates' hands, gold, status, votes) |
+ | `--draw-knowledge-test` | the public draw-pile position tracker (`KNOWN_DRAW_POSITIONS`): every way a card gets a public position (top / bottom placements, Innate, Imbued, draws, auto-play from the pile, transforms, upgrades, shuffles) and every way it loses it, plus the leak checks of the resulting frames |
+ | `--search-fork-test --mode fidelity\|macro-leak\|macro-fork-leak\|deck-fork` | the search extension (`--serve --search`): `fidelity` and `macro-fork-leak` need Linux (`fork()`): forked children reproduce the parent exactly, and a child resampled outside combat behaves the same whether or not the hidden state (RNG streams, grab bags, unvisited rooms, future acts) was scrambled before; `macro-leak` is the same check by replay (Windows too); `deck-fork` (Windows too): the FORK_DECK command - restart the current fight with another deck, wire parser, deck spec, HP / gold / relics kept, no side effect on the parent |
+ | `obs --selftest --cases frames_mp,protocol_mp,leak_team` | opt-in multi-seat cases (not in the default list): every frame of 2 / 3 / 4-seat runs against the format + erratum H5; the protocol with `n_seats` 2-4; the TEAM leak suite |
