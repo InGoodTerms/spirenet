@@ -1,0 +1,19 @@
+[Unit]
+Description=SpireNet locally approved bounded training dispatcher
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:%h/.dotnet:/usr/local/bin:/usr/bin:/bin
+Environment=GH_PROMPT_DISABLED=1
+ExecStart=/usr/bin/env python -B %h/.local/lib/spire-dispatch-v3/remote_dispatch_v3.py --pr 2 --allow-training --publish-aggregate
+Restart=on-failure
+RestartSec=60
+KillMode=mixed
+TimeoutStopSec=240
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

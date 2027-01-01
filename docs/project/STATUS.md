@@ -12,7 +12,7 @@ This is a handoff snapshot, not a live dashboard. Latest *verified* evaluation: 
 | Next milestone | Confirm >=25% A0 and pass post-audit safety/validation gates, then pilot A1/A2 |
 
 ## Current work
-TRAIN-001: Continue ordinary PPO from v16074. New config: py/configs/runs/tyler-ironclad-main-v16074.json; expected output runs/tyler-ironclad-main-v16074/. Planned duration 28,800 s, seed 4244. Config is untracked in the latest git status. Actual current training process and checkpoint creation are **not yet verified**; dashboard open initially failed because dashboard.html did not exist. Check process/log/metrics before restarting. Earlier STOP file in the original r1 run does not affect this new run; avoid deleting STOP files without verifying the target and owner intent.
+TRAIN-001: Ordinary PPO mainline continued from v16074 and was stopped by the owner to validate remote management. The approved baseline was copied and verified locally. First remote 600 s experiment 8236248259 started at 17:12 ET, with remote inspection v19721 / 82,849,466 lifetime samples. No new score or terminal outcome verified yet. Owner requested one additional eight-hour continuation; scheduled manager follow-up checks duration/STOP/real eval before launch. Preserve original runs and STOP files.
 
 DOC-001: Documentation installed; initial Git commit prepared. No existing project docs were shown in tracked-file listing (only upstream docs/TRAINING.md and its Chinese translation).
 
@@ -29,3 +29,6 @@ Confirmed static issues: bare resume can fall through to fresh initialization; p
 - Independent live-game seed/state parity and broader hidden-information audit remain pending.
 - Untracked configurations, practice script, validation panel and bench artifacts require selective review before Git inclusion; do not stage everything.
 - No A10 evaluation yet. Earlier A0 panel is a repeatedly used development benchmark, not a fresh final holdout.
+
+## Remote operations update — 2026-12-30 17:18 ET
+V3 local GPU launch, code staging, CPU sandbox test, docs deployment and profile preflight verified. Eight-hour job is conditional, not yet launched. Boot-before-login/recovery test pending; see INFRA-005. Training Validation Agent added (daily; weekly RL research screening) alongside Update, Dashboard Research and Project Audit agents. Aggregate-only reporting approved. No proprietary game files or checkpoints in Git.

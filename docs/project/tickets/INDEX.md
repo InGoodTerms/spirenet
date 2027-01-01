@@ -20,6 +20,7 @@ One ticket per meaningful task, bug or research idea. Move its Markdown file fro
 | TRAIN-004 | Backlog — high | Verify effective ascension sampling / overrides |
 | VAL-002 | Backlog — high | Production-flag hidden-information audit |
 | INFRA-004 | Backlog — high | Compatibility and run provenance safeguards |
+| INFRA-005 | Active — GPU launch verified | Restricted local execution queue; pilot completion and reboot verification |
 | VAL-003 | Backlog — high for real-host gate | Evaluation integrity and holdouts |
 | PERF-001 | Backlog — next inter-session benchmark | Actor batching and throughput |
 | PERF-002 | Backlog | Separate learner BF16 experiment |

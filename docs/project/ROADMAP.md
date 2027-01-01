@@ -39,3 +39,10 @@ Ironclad A10, begin staged AgentOWL and milestone-credit
 experiments. Use external CPU tests to screen candidates
 before spending local GPU time. Only promote improvements
 after controlled full-game evaluation.
+
+## Remote project operations — owner request 2026-12-30
+- [x] Scoped remote connection, isolated CPU tests, docs deployment and protected-profile GPU start.
+- [ ] Verify clean 600 s duration, remote graceful stop, and complete 256-episode real-host evaluation (INFRA-005); then launch one authorized 8 h ordinary A0 PPO continuation. Measure terminal outcome and evaluate before curriculum decisions.
+- [ ] Verify automatic user service startup after reboot, including pre-login lingering, credentials and network availability; no reboot during training. Fail closed after interrupted job; no automatic model restart.
+- [x] Add daily independent Training Validation Agent with weekly RL research screening. Existing release watch, dashboard research and project audit continue. Manager alone dispatches authorized jobs; agents recommend and report, not mutate the live trainer.
+- [ ] After remote pilots, complete safety/provenance and validation gates before new ascensions. No change to existing milestone schedule or 50% A10 research gate.

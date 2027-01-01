@@ -1,0 +1,18 @@
+[Unit]
+Description=SpireNet remote dispatch (status-only pilot)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=GH_PROMPT_DISABLED=1
+ExecStart=/usr/bin/env python -B %h/.local/bin/spire-dispatch-pilot-v1.py --pr 2
+Restart=on-failure
+RestartSec=60
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

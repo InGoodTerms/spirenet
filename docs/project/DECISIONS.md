@@ -34,3 +34,9 @@ resources. Major experimental policy changes begin at
 | DEC-017 | Active | Run production-flag hidden-information and independent game parity validation; passing internal replay and baseline leak tests alone does not establish full fidelity. |
 | DEC-018 | Active | Basic throughput profiling is allowed between sessions now, independent of the 50% A10 research gate. Promote isolated changes only with repeated measured improvement and no material regression; do not change the live trainer. |
 | DEC-019 | Active | Dashboard remains read-only; cache historical input and incrementally tail current metrics. Card analytics remains evaluation-only, opt-in and gated on performance; no extra games for dashboard refresh. |
+
+## Remote operations — 2026-12-30
+| ID | Status | Decision / rationale |
+|---|---|---|
+| DEC-021 | Active | Owner requests reconnect at PC boot and one 8 h continuation. Keep scoped user service, no unrestricted shell or automatic interrupted-job resume. Require both short pilots and real evaluation before 8 h; preserve checkpoints and exact STOP scope. Verify pre-login lingering locally; no reboot mid-run. |
+| DEC-022 | Active | Add independent daily Training Validation Agent with weekly research screening. Retain existing audit/update/dashboard agents. Agents report evidence; project manager controls authorized queue. No independent GPU jobs or changes to live training. |
